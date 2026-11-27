@@ -582,10 +582,8 @@ impl NavPath {
             let s = self.0.to_string_lossy().into_owned();
             let (prefix, tail) = if let Some(t) = s.strip_prefix(REMOTE_ABS_PREFIX) {
                 (REMOTE_ABS_PREFIX, t)
-            } else if let Some(t) = s.strip_prefix(REMOTE_PREFIX) {
-                (REMOTE_PREFIX, t)
             } else {
-                return None;
+                (REMOTE_PREFIX, s.strip_prefix(REMOTE_PREFIX)?)
             };
             if !tail.contains('\\') {
                 return Some(Self::remotes_root());
@@ -726,7 +724,7 @@ mod tests {
         assert_eq!(p.rclone_arg().as_deref(), Some("mac:users"));
     }
 
-    const SNAP: &str = "2026-10-22 10:13 data 4f13f557";
+    const SNAP: &str = "data 2026-10-22 10:13 4f13f557";
 
     #[test]
     fn rustic_repo_spec_survives_as_one_component() {

@@ -1099,6 +1099,39 @@
       ]
     },
     {
+      "out": "password_prompt.wav",
+      "normalize": -13.0,
+      "duration": 0.55,
+      "layers": [
+        {
+          "type": "sfx",
+          "kind": "click",
+          "params": {
+            "tone": 1800
+          },
+          "gain": 0.3
+        },
+        {
+          "type": "seq",
+          "inst": "kalimba",
+          "steps": "E5:0.12 A5:0.3",
+          "vel": 0.55,
+          "gain": 0.8,
+          "at": 0.03
+        }
+      ],
+      "fx": [
+        {
+          "type": "lowpass",
+          "cutoff": 5000
+        },
+        {
+          "type": "trim",
+          "threshold": -42
+        }
+      ]
+    },
+    {
       "out": "cancelled.wav",
       "duration": 0.4,
       "layers": [

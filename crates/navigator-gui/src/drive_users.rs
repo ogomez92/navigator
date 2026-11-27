@@ -38,15 +38,25 @@ static SEQ: AtomicU32 = AtomicU32::new(0);
 /// `Some(Err)` when it is one but malformed — the caller must exit, never
 /// open a window.
 pub fn parse_helper_args(argv: &[String]) -> Option<Result<(String, PathBuf), String>> {
-    if argv.first().map(String::as_str) != Some(HELPER_FLAG) {
+    parse_flagged(HELPER_FLAG, argv)
+}
+
+/// `<flag> <root> --out <file>`, the shape every elevated helper shares.
+/// `None` when `argv` is not that helper; `Some(Err)` when it is but is
+/// malformed.
+pub(crate) fn parse_flagged(
+    flag: &str,
+    argv: &[String],
+) -> Option<Result<(String, PathBuf), String>> {
+    if argv.first().map(String::as_str) != Some(flag) {
         return None;
     }
     let root = match argv.get(1) {
         Some(r) if !r.starts_with("--") => r.clone(),
-        _ => return Some(Err(format!("{HELPER_FLAG} needs a drive root"))),
+        _ => return Some(Err(format!("{flag} needs a drive root"))),
     };
     if argv.get(2).map(String::as_str) != Some(OUT_FLAG) {
-        return Some(Err(format!("{HELPER_FLAG} needs {OUT_FLAG} <file>")));
+        return Some(Err(format!("{flag} needs {OUT_FLAG} <file>")));
     }
     let Some(out) = argv.get(3) else {
         return Some(Err(format!("{OUT_FLAG} needs a file path")));
@@ -73,6 +83,25 @@ pub fn run_helper(root: &str, out: &PathBuf) -> i32 {
 /// prompt was declined, the helper did not start, it timed out, or its
 /// output could not be read.
 pub fn scan_elevated(root: &str) -> Result<Vec<DriveUser>, String> {
+    let bytes = run_elevated(
+        HELPER_FLAG,
+        root,
+        crate::tempsweep::DRIVE_USERS_PREFIX,
+        "scan",
+    )?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("scan result unreadable: {e}"))
+}
+
+/// Re-execute navigator as `<flag> <root> --out <tmp>` under `runas`, wait
+/// for it (UAC prompt included) and return the bytes it wrote. `what`
+/// names the job in the error sentences ("the administrator scan failed").
+/// Blocks; worker thread only.
+pub(crate) fn run_elevated(
+    flag: &str,
+    root: &str,
+    temp_prefix: &str,
+    what: &str,
+) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -82,14 +111,14 @@ pub fn scan_elevated(root: &str) -> Result<Vec<DriveUser>, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate navigator.exe: {e}"))?;
     let out = std::env::temp_dir().join(format!(
         "{}{}-{}.json",
-        crate::tempsweep::DRIVE_USERS_PREFIX,
+        temp_prefix,
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed),
     ));
     let _ = std::fs::remove_file(&out);
 
     let argv = [
-        HELPER_FLAG.to_string(),
+        flag.to_string(),
         root.to_string(),
         OUT_FLAG.to_string(),
         out.to_string_lossy().into_owned(),
@@ -123,7 +152,7 @@ pub fn scan_elevated(root: &str) -> Result<Vec<DriveUser>, String> {
         if waited == WAIT_OBJECT_0 {
             Ok(code)
         } else {
-            Err("the administrator scan did not finish in time".to_string())
+            Err(format!("the administrator {what} did not finish in time"))
         }
     };
     let bytes = std::fs::read(&out);
@@ -131,10 +160,13 @@ pub fn scan_elevated(root: &str) -> Result<Vec<DriveUser>, String> {
 
     match result? {
         0 => {}
-        code => return Err(format!("the administrator scan failed (exit code {code})")),
+        code => {
+            return Err(format!(
+                "the administrator {what} failed (exit code {code})"
+            ));
+        }
     }
-    let bytes = bytes.map_err(|e| format!("cannot read the scan result: {e}"))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("scan result unreadable: {e}"))
+    bytes.map_err(|e| format!("cannot read the {what} result: {e}"))
 }
 
 #[cfg(test)]

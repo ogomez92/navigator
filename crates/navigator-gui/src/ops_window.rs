@@ -5,9 +5,18 @@
 //! underneath, Close button. Tab cycles list ↔ detail ↔ close ↔ list.
 //! Escape closes the window.
 //!
-//! Enter / double-click on a list row restores that operation via
-//! `AppState::op_restore_from_history` — same semantics the submenu had,
-//! just with room to see what you're about to re-seed first.
+//! Each row names the operation, the folder, the time and whether it can
+//! still be undone; the detail pane says what became of the items (trash,
+//! gone for good, the share's recycle bin) and lists every path. Undo
+//! status comes from the in-memory undo stack via
+//! `AppState::undo_status` — nothing here stats a file.
+//!
+//! Buttons, each enabled only when it means something for the row:
+//! **Undo** reverses that operation (`AppState::undo_history_entry`, any
+//! entry still on this session's stack, not just the newest); **Go to**
+//! opens the folder it happened in with the caret on the item; **Put on
+//! clipboard** re-seeds the clipboard, which is also what Enter /
+//! double-click do (`AppState::op_restore_from_history`).
 //!
 //! Follows the singleton pattern from `viewer` / `progress`: one HWND
 //! per class, recreated on reopen after destroy.
@@ -20,24 +29,29 @@ use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HCURSOR, HMENU, IDC_ARROW,
     LoadCursorW, MoveWindow, RegisterClassExW, SW_SHOW, SendMessageW, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT,
-    WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SIZEBOX, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SIZEBOX,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::app::AppState;
-use crate::clipboard::{HistoryEntry, entry_details, entry_label, load_history};
+use crate::clipboard::{
+    HistoryEntry, UndoStatus, can_put_on_clipboard, entry_details, goto_target, load_history,
+    row_label,
+};
 
 const IDC_LIST: u16 = 501;
 const IDC_DETAIL: u16 = 502;
 const IDC_BTN_RESTORE: u16 = 503;
 const IDC_BTN_CLOSE: u16 = 504;
+const IDC_BTN_UNDO: u16 = 505;
+const IDC_BTN_GOTO: u16 = 506;
 
 const CLASS: PCWSTR = w!("NavigatorOpsHistory");
 
@@ -48,11 +62,15 @@ const LB_GETCURSEL: u32 = 0x0188;
 const LB_SETCURSEL: u32 = 0x0186;
 const LB_RESETCONTENT: u32 = 0x0184;
 const LB_ADDSTRING: u32 = 0x0180;
+const LB_GETCOUNT: u32 = 0x018B;
+const WA_INACTIVE: usize = 0;
 
 struct Data {
     state: Arc<AppState>,
     list: HWND,
     detail: HWND,
+    btn_undo: HWND,
+    btn_goto: HWND,
     btn_restore: HWND,
     btn_close: HWND,
     entries: Vec<HistoryEntry>,
@@ -154,12 +172,22 @@ fn build_children(parent: HWND, state: Arc<AppState>) -> Data {
 
     let list = mklist(parent, 10, 10, 700, 200, IDC_LIST);
     let detail = mkmulti(parent, 10, 220, 700, 260, IDC_DETAIL);
-    let btn_restore = mkbutton(parent, "&Restore", 530, 490, 85, 28, IDC_BTN_RESTORE);
+    // Created in tab order: list, detail, then the buttons left to right.
+    let btn_undo = mkbutton(parent, "&Undo", 0, 490, 85, 28, IDC_BTN_UNDO);
+    let btn_goto = mkbutton(parent, "&Go to", 0, 490, 85, 28, IDC_BTN_GOTO);
+    let btn_restore = mkbutton(
+        parent,
+        "Put on c&lipboard",
+        0,
+        490,
+        120,
+        28,
+        IDC_BTN_RESTORE,
+    );
     let btn_close = mkbutton(parent, "&Close", 625, 490, 85, 28, IDC_BTN_CLOSE);
-    apply_font(list);
-    apply_font(detail);
-    apply_font(btn_restore);
-    apply_font(btn_close);
+    for h in [list, detail, btn_undo, btn_goto, btn_restore, btn_close] {
+        apply_font(h);
+    }
 
     // Listbox + EDIT need tab-cycling into the parent dialog order and
     // Esc-close. Without the subclasses Tab gets trapped and Esc is
@@ -168,6 +196,8 @@ fn build_children(parent: HWND, state: Arc<AppState>) -> Data {
     crate::window::install_tab_nav(detail);
     crate::window::install_esc_close(list);
     crate::window::install_esc_close(detail);
+    crate::window::install_esc_close(btn_undo);
+    crate::window::install_esc_close(btn_goto);
     crate::window::install_esc_close(btn_restore);
     crate::window::install_esc_close(btn_close);
 
@@ -175,6 +205,8 @@ fn build_children(parent: HWND, state: Arc<AppState>) -> Data {
         state,
         list,
         detail,
+        btn_undo,
+        btn_goto,
         btn_restore,
         btn_close,
         entries: Vec::new(),
@@ -201,8 +233,11 @@ fn layout(hwnd: HWND) {
     let detail_y = pad + list_h + pad;
     let detail_h = (h - detail_y - pad * 2 - btn_h).max(60);
     let btn_y = detail_y + detail_h + pad;
+    let wide_w = 120;
     let btn_close_x = (w - btn_w - pad).max(pad);
-    let btn_restore_x = btn_close_x - btn_w - pad;
+    let btn_restore_x = btn_close_x - wide_w - pad;
+    let btn_goto_x = btn_restore_x - btn_w - pad;
+    let btn_undo_x = btn_goto_x - btn_w - pad;
 
     unsafe {
         let _ = MoveWindow(d.list, pad, pad, (w - pad * 2).max(40), list_h, true);
@@ -214,7 +249,9 @@ fn layout(hwnd: HWND) {
             detail_h,
             true,
         );
-        let _ = MoveWindow(d.btn_restore, btn_restore_x, btn_y, btn_w, btn_h, true);
+        let _ = MoveWindow(d.btn_undo, btn_undo_x, btn_y, btn_w, btn_h, true);
+        let _ = MoveWindow(d.btn_goto, btn_goto_x, btn_y, btn_w, btn_h, true);
+        let _ = MoveWindow(d.btn_restore, btn_restore_x, btn_y, wide_w, btn_h, true);
         let _ = MoveWindow(d.btn_close, btn_close_x, btn_y, btn_w, btn_h, true);
     }
 }
@@ -244,10 +281,27 @@ fn refresh_entries(hwnd: HWND) {
             );
         }
         set_text(d.detail, "No recent operations recorded yet.");
+        update_buttons(d, None);
         return;
     }
+    fill_rows(d);
+    let sel = if prev >= 0 && (prev as usize) < d.entries.len() {
+        prev as usize
+    } else {
+        0
+    };
+    select_row(d, sel);
+}
+
+/// (Re)write every row's label from the cached entries. No disk: the
+/// only thing that changes between calls is each row's undo status, and
+/// that is read from the in-memory undo stack.
+fn fill_rows(d: &Data) {
+    unsafe {
+        SendMessageW(d.list, LB_RESETCONTENT, Some(WPARAM(0)), Some(LPARAM(0)));
+    }
     for e in &d.entries {
-        let label = entry_label(e);
+        let label = row_label(e, d.state.undo_status(e.id));
         let w: Vec<u16> = label.encode_utf16().chain([0]).collect();
         unsafe {
             SendMessageW(
@@ -258,24 +312,69 @@ fn refresh_entries(hwnd: HWND) {
             );
         }
     }
-    let sel = if prev >= 0 && (prev as usize) < d.entries.len() {
-        prev as usize
-    } else {
-        0
-    };
+}
+
+fn select_row(d: &Data, idx: usize) {
     unsafe {
-        SendMessageW(d.list, LB_SETCURSEL, Some(WPARAM(sel)), Some(LPARAM(0)));
+        SendMessageW(d.list, LB_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
     }
-    update_detail_pane(d, sel);
+    update_detail_pane(d, idx);
+}
+
+/// Re-label the rows in place after something changed an undo status (an
+/// undo from here, or Ctrl+Z in the main window while this one was in
+/// the background), keeping the caret on the same row.
+fn relabel(d: &Data) {
+    if d.entries.is_empty() {
+        return;
+    }
+    let count =
+        unsafe { SendMessageW(d.list, LB_GETCOUNT, Some(WPARAM(0)), Some(LPARAM(0))).0 } as usize;
+    if count != d.entries.len() {
+        return;
+    }
+    let sel = selected(d).unwrap_or(0);
+    fill_rows(d);
+    select_row(d, sel);
 }
 
 fn update_detail_pane(d: &Data, idx: usize) {
-    let text = d
-        .entries
-        .get(idx)
-        .map(entry_details)
+    let entry = d.entries.get(idx);
+    let text = entry
+        .map(|e| entry_details(e, d.state.undo_status(e.id)))
         .unwrap_or_else(|| "No selection.".to_string());
     set_text(d.detail, &text);
+    update_buttons(d, entry);
+}
+
+/// Enable each button only when it means something for the highlighted
+/// row. A disabled button is skipped by Tab and read as unavailable, so
+/// the row's possibilities are audible without pressing anything.
+fn update_buttons(d: &Data, entry: Option<&HistoryEntry>) {
+    let undo = entry.is_some_and(|e| d.state.undo_status(e.id) == UndoStatus::CanUndo);
+    let goto = entry.is_some_and(|e| goto_target(e).is_some());
+    let clip = entry.is_some_and(can_put_on_clipboard);
+    unsafe {
+        // Disabling the focused control strands keyboard focus on nothing;
+        // hand it to the list first.
+        let focus = GetFocus();
+        for (h, on) in [
+            (d.btn_undo, undo),
+            (d.btn_goto, goto),
+            (d.btn_restore, clip),
+        ] {
+            if !on && focus == h {
+                let _ = SetFocus(Some(d.list));
+            }
+            let _ = EnableWindow(h, on);
+        }
+    }
+}
+
+fn selected(d: &Data) -> Option<usize> {
+    let idx =
+        unsafe { SendMessageW(d.list, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as i32 };
+    (idx >= 0 && (idx as usize) < d.entries.len()).then_some(idx as usize)
 }
 
 fn set_text(h: HWND, s: &str) {
@@ -315,8 +414,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                 Some(WPARAM(0)), Some(LPARAM(0))).0 as i32;
                             if idx >= 0 { update_detail_pane(d, idx as usize); }
                         }
-                        LBN_DBLCLK => {
-                            restore_selected(d);
+                        LBN_DBLCLK if restore_selected(d) => {
                             let _ = DestroyWindow(hwnd);
                         }
                         _ => {}
@@ -324,20 +422,48 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     LRESULT(0)
                 }
                 IDC_BTN_RESTORE => {
-                    restore_selected(d);
-                    let _ = DestroyWindow(hwnd);
+                    if restore_selected(d) {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    LRESULT(0)
+                }
+                IDC_BTN_UNDO => {
+                    if let Some(e) = selected(d).and_then(|i| d.entries.get(i)) {
+                        d.state.undo_history_entry(e.id);
+                    }
+                    // Stay open so the row can be heard to say "undone".
+                    let _ = SetFocus(Some(d.list));
+                    relabel(d);
+                    LRESULT(0)
+                }
+                IDC_BTN_GOTO => {
+                    if goto_selected(d) {
+                        let _ = DestroyWindow(hwnd);
+                    }
                     LRESULT(0)
                 }
                 IDC_BTN_CLOSE => { let _ = DestroyWindow(hwnd); LRESULT(0) }
                 1 /* IDOK */ => {
-                    // Enter inside the list restores the highlighted row.
-                    restore_selected(d);
-                    let _ = DestroyWindow(hwnd);
+                    // Enter inside the list puts the highlighted row's
+                    // items back on the clipboard.
+                    if restore_selected(d) {
+                        let _ = DestroyWindow(hwnd);
+                    }
                     LRESULT(0)
                 }
                 2 /* IDCANCEL */ => { let _ = DestroyWindow(hwnd); LRESULT(0) }
                 _ => LRESULT(0),
             }
+        },
+        WM_ACTIVATE => unsafe {
+            // Coming back from the main window: a Ctrl+Z there may have
+            // changed what can be undone.
+            if (wp.0 & 0xFFFF) != WA_INACTIVE
+                && let Some(d) = data(hwnd)
+            {
+                relabel(d);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         },
         WM_CLOSE => unsafe {
             let _ = DestroyWindow(hwnd);
@@ -358,16 +484,35 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
-fn restore_selected(d: &Data) {
-    if d.entries.is_empty() {
-        return;
+/// Put the highlighted row's items on the clipboard. `false` when the
+/// row has nothing that could go there — the window stays open and says
+/// why, instead of closing on a no-op.
+fn restore_selected(d: &Data) -> bool {
+    let Some(e) = selected(d).and_then(|i| d.entries.get(i)) else {
+        return false;
+    };
+    if !can_put_on_clipboard(e) {
+        d.state
+            .say("nothing from this one can go on the clipboard", true);
+        return false;
     }
-    let idx =
-        unsafe { SendMessageW(d.list, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as i32 };
-    if idx < 0 {
-        return;
-    }
-    d.state.op_restore_from_history(idx as usize);
+    d.state.op_restore_from_history(e);
+    true
+}
+
+/// Open the folder the highlighted operation happened in, caret on its
+/// item. `false` when the row names no usable path.
+fn goto_selected(d: &Data) -> bool {
+    let Some(target) = selected(d)
+        .and_then(|i| d.entries.get(i))
+        .and_then(goto_target)
+        .and_then(|t| navigator_core::NavPath::new(std::path::PathBuf::from(t)).ok())
+    else {
+        d.state.say("no folder to go to for this one", true);
+        return false;
+    };
+    d.state.jump_to(target);
+    true
 }
 
 unsafe fn data<'a>(hwnd: HWND) -> Option<&'a mut Data> {

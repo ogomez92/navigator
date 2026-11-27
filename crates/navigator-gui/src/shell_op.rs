@@ -376,9 +376,8 @@ fn shell_delete(sources: &[PathBuf]) -> io::Result<bool> {
 }
 
 /// Copy or move `sources` into the `dest` directory via the Windows
-/// shell copy engine (`SHFileOperationW`). This is the deliberate
-/// exception to the "all mutations go through rclone" invariant: the
-/// shell engine is what antivirus recognises as a legitimate file
+/// shell copy engine (`SHFileOperationW`), on purpose rather than
+/// rclone: the shell engine is what antivirus recognises as a legitimate file
 /// operation, so pasting thousands of files this way avoids the
 /// heuristics that flag rclone. The shell owns the (accessible) progress
 /// and overwrite-conflict UI.

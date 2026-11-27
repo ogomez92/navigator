@@ -126,7 +126,11 @@ pub struct AppState {
     /// LIFO stack of reversible actions. In-memory only (does not persist
     /// across runs); bounded to `UNDO_STACK_MAX`. Push on every mutating
     /// op, pop on `op_undo`.
-    undo_stack: Mutex<Vec<UndoAction>>,
+    undo_stack: Mutex<Vec<UndoEntry>>,
+    /// History ids of operations undone this session, so the ops window
+    /// can say "undone" rather than just "can't undo". In memory only, like
+    /// the stack it shadows.
+    undone: Mutex<std::collections::HashSet<u64>>,
     /// Self-referential weak pointer populated in `new` so worker
     /// threads can reach back into the `AppState` (e.g. to set
     /// `pending_focus` after a revert-delete) without us having to
@@ -236,6 +240,30 @@ enum UndoAction {
     /// target of a trash-rename during `op_delete`; undo moves the
     /// trash entry back to its original path.
     Delete { pairs: Vec<(NavPath, NavPath)> },
+}
+
+/// Which history entry an undo action reverses. `id` matches
+/// [`crate::clipboard::HistoryEntry::id`] (0 = no entry); `label` is what
+/// the "undo" entry recorded for it says it undid.
+#[derive(Debug, Clone)]
+struct HistoryTag {
+    id: u64,
+    label: String,
+}
+
+impl HistoryTag {
+    fn of(e: &crate::clipboard::HistoryEntry) -> Self {
+        Self {
+            id: e.id,
+            label: crate::clipboard::entry_label(e),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UndoEntry {
+    tag: HistoryTag,
+    action: UndoAction,
 }
 
 /// Which folder the user is effectively in, given an in-flight
@@ -372,6 +400,7 @@ impl AppState {
             next_nav_sound: Mutex::new(SoundEvent::Startup),
             type_ahead: Mutex::new((String::new(), std::time::Instant::now())),
             undo_stack: Mutex::new(Vec::new()),
+            undone: Mutex::new(std::collections::HashSet::new()),
             self_weak: OnceCell::new(),
             remote_cache: Arc::new(RemoteCache::new()),
             ops_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -600,7 +629,7 @@ impl AppState {
         // runs rustic blocks in `SendMessageW` until the user answers.
         let target = HwndSend(hwnd);
         self.rustic.set_prompter(Arc::new(move |repo, retry| {
-            ask_password(target, repo, retry)
+            ask_password(target, crate::password_dialog::Kind::Rustic, repo, retry)
         }));
     }
     fn hwnd(&self) -> Option<HwndSend> {
@@ -1384,64 +1413,128 @@ impl AppState {
             .expect("spawn remote-open worker");
     }
 
-    fn push_undo(&self, a: UndoAction) {
+    fn push_undo(&self, tag: HistoryTag, action: UndoAction) {
         let mut g = self.undo_stack.lock();
-        g.push(a);
+        g.push(UndoEntry { tag, action });
         if g.len() > UNDO_STACK_MAX {
             let excess = g.len() - UNDO_STACK_MAX;
             g.drain(0..excess);
         }
     }
 
+    /// Whether the history entry `id` can still be undone from here. A
+    /// scan of the in-memory stack (at most [`UNDO_STACK_MAX`] entries) —
+    /// no disk, which is what lets the ops window show it on every row.
+    pub fn undo_status(&self, id: u64) -> crate::clipboard::UndoStatus {
+        use crate::clipboard::UndoStatus;
+        if id == 0 {
+            return UndoStatus::No;
+        }
+        if self.undo_stack.lock().iter().any(|u| u.tag.id == id) {
+            UndoStatus::CanUndo
+        } else if self.undone.lock().contains(&id) {
+            UndoStatus::Undone
+        } else {
+            UndoStatus::No
+        }
+    }
+
     /// Reverse the most recent undoable action. Clipboard restores happen
     /// inline; paste reversals spawn a worker because they call rclone.
     pub fn op_undo(&self) {
-        let action = { self.undo_stack.lock().pop() };
-        let Some(action) = action else {
+        let entry = { self.undo_stack.lock().pop() };
+        let Some(entry) = entry else {
             self.say("nothing to undo", false);
             return;
         };
-        match action {
+        if let Some(back) = self.run_undo(entry) {
+            self.undo_stack.lock().push(back);
+        }
+    }
+
+    /// Undo one specific operation picked in the ops window, wherever it
+    /// sits on the stack. The reversals are independent of each other —
+    /// each one skips anything that has since moved or been re-occupied —
+    /// so reaching past newer entries is safe.
+    pub fn undo_history_entry(&self, id: u64) {
+        let taken = {
+            let mut g = self.undo_stack.lock();
+            g.iter()
+                .rposition(|u| id != 0 && u.tag.id == id)
+                .map(|i| (i, g.remove(i)))
+        };
+        let Some((idx, entry)) = taken else {
+            self.say("that operation can no longer be undone", true);
+            self.play(SoundEvent::Error);
+            return;
+        };
+        if let Some(back) = self.run_undo(entry) {
+            let mut g = self.undo_stack.lock();
+            let idx = idx.min(g.len());
+            g.insert(idx, back);
+        }
+    }
+
+    /// Start reversing `entry`. Returns it back when it can't run yet (a
+    /// paste whose undo targets the worker hasn't published), so the
+    /// caller can put it back where it was.
+    fn run_undo(&self, entry: UndoEntry) -> Option<UndoEntry> {
+        let UndoEntry { tag, action } = entry;
+        let undone_paths: Vec<String> = match action {
             UndoAction::ClipChange { prev } => {
                 crate::clipboard::save_clip(&prev);
                 self.say(
                     &format!("undo: clipboard reverted ({} items)", prev.sources.len()),
                     false,
                 );
+                Vec::new()
             }
             UndoAction::Paste { plan, cut_mode } => {
                 let Some((created, originals)) = plan.targets() else {
                     // The worker has not finished deciding which
-                    // destinations this paste is allowed to remove. Put
-                    // the entry back so the next Ctrl+Z gets it, rather
-                    // than reverting a superset and deleting files the
-                    // conflict mode deliberately spared.
-                    self.push_undo(UndoAction::Paste { plan, cut_mode });
+                    // destinations this paste is allowed to remove. Hand
+                    // the entry back so the next undo gets it, rather than
+                    // reverting a superset and deleting files the conflict
+                    // mode deliberately spared.
                     self.say("paste still starting — try undo again in a moment", true);
-                    return;
+                    return Some(UndoEntry {
+                        tag,
+                        action: UndoAction::Paste { plan, cut_mode },
+                    });
                 };
                 self.say(
                     &format!("undo: reverting paste of {} items", created.len(),),
                     false,
                 );
+                let paths = created.iter().map(|p| p.to_string()).collect();
                 let state = self.clone_for_worker();
                 std::thread::Builder::new()
                     .name("navigator-undo-paste".into())
                     .spawn(move || state.run_revert_paste(created, originals, cut_mode))
                     .expect("spawn undo-paste worker");
+                paths
             }
             UndoAction::Delete { pairs } => {
                 self.say(
                     &format!("undo: restoring {} deleted items", pairs.len()),
                     false,
                 );
+                let paths = pairs.iter().map(|(_, o)| o.to_string()).collect();
                 let state = self.clone_for_worker();
                 std::thread::Builder::new()
                     .name("navigator-undo-delete".into())
                     .spawn(move || state.run_revert_delete(pairs))
                     .expect("spawn undo-delete worker");
+                paths
             }
+        };
+        if tag.id != 0 {
+            self.undone.lock().insert(tag.id);
         }
+        let mut h = crate::clipboard::HistoryEntry::new("undo", undone_paths);
+        h.undid = tag.label;
+        crate::clipboard::push_history(h);
+        None
     }
 
     pub fn op_copy(&self) {
@@ -1458,13 +1551,10 @@ impl AppState {
             cut: false,
             ts: crate::clipboard::now_ts(),
         });
-        crate::clipboard::push_history(crate::clipboard::HistoryEntry {
-            kind: "copy".into(),
-            sources,
-            dest: None,
-            ts: crate::clipboard::now_ts(),
-        });
-        self.push_undo(UndoAction::ClipChange { prev });
+        let h = crate::clipboard::HistoryEntry::new("copy", sources);
+        let tag = HistoryTag::of(&h);
+        crate::clipboard::push_history(h);
+        self.push_undo(tag, UndoAction::ClipChange { prev });
         self.play(SoundEvent::Copy);
         self.say(&format!("{} items copied to clipboard", n), false);
     }
@@ -1486,13 +1576,10 @@ impl AppState {
             cut: true,
             ts: crate::clipboard::now_ts(),
         });
-        crate::clipboard::push_history(crate::clipboard::HistoryEntry {
-            kind: "cut".into(),
-            sources,
-            dest: None,
-            ts: crate::clipboard::now_ts(),
-        });
-        self.push_undo(UndoAction::ClipChange { prev });
+        let h = crate::clipboard::HistoryEntry::new("cut", sources);
+        let tag = HistoryTag::of(&h);
+        crate::clipboard::push_history(h);
+        self.push_undo(tag, UndoAction::ClipChange { prev });
         self.play(SoundEvent::Cut);
         self.say(&format!("{} items cut to clipboard", n), false);
     }
@@ -1524,16 +1611,13 @@ impl AppState {
                 ts: crate::clipboard::now_ts(),
             };
             crate::clipboard::save_clip(&clip);
-            crate::clipboard::push_history(crate::clipboard::HistoryEntry {
-                kind: if cut_mode {
-                    "cut".into()
-                } else {
-                    "copy".into()
-                },
-                sources: incoming_s,
-                dest: None,
-                ts: crate::clipboard::now_ts(),
-            });
+            let h = crate::clipboard::HistoryEntry::new(
+                if cut_mode { "cut" } else { "copy" },
+                incoming_s,
+            );
+            let tag = HistoryTag::of(&h);
+            crate::clipboard::push_history(h);
+            self.push_undo(tag, UndoAction::ClipChange { prev });
             self.play(if cut_mode {
                 SoundEvent::Cut
             } else {
@@ -1564,17 +1648,17 @@ impl AppState {
         let added = added_paths.len();
         crate::clipboard::save_clip(&clip);
         if added > 0 {
-            crate::clipboard::push_history(crate::clipboard::HistoryEntry {
-                kind: if cut_mode {
-                    "append-cut".into()
+            let h = crate::clipboard::HistoryEntry::new(
+                if cut_mode {
+                    "append-cut"
                 } else {
-                    "append-copy".into()
+                    "append-copy"
                 },
-                sources: added_paths,
-                dest: None,
-                ts: crate::clipboard::now_ts(),
-            });
-            self.push_undo(UndoAction::ClipChange { prev });
+                added_paths,
+            );
+            let tag = HistoryTag::of(&h);
+            crate::clipboard::push_history(h);
+            self.push_undo(tag, UndoAction::ClipChange { prev });
             self.play(if cut_mode {
                 SoundEvent::Cut
             } else {
@@ -1656,12 +1740,11 @@ impl AppState {
         }
         let restoring = sources.iter().any(|s| s.is_rustic());
 
-        crate::clipboard::push_history(crate::clipboard::HistoryEntry {
-            kind: "paste".into(),
-            sources: clip.sources.clone(),
-            dest: Some(dest.to_string()),
-            ts: crate::clipboard::now_ts(),
-        });
+        let mut h = crate::clipboard::HistoryEntry::new("paste", clip.sources.clone());
+        h.dest = Some(dest.to_string());
+        h.cut = clip.cut;
+        let tag = HistoryTag::of(&h);
+        crate::clipboard::push_history(h);
 
         // Record undo BEFORE spawning the worker so Ctrl+Z can target the
         // paste even if it's still in flight.
@@ -1681,10 +1764,13 @@ impl AppState {
         // block the message pump for the length of the clipboard. What is
         // pushed here is the empty plan the worker fills in.
         let plan = Arc::new(PastePlan::default());
-        self.push_undo(UndoAction::Paste {
-            plan: plan.clone(),
-            cut_mode: clip.cut,
-        });
+        self.push_undo(
+            tag,
+            UndoAction::Paste {
+                plan: plan.clone(),
+                cut_mode: clip.cut,
+            },
+        );
 
         // Fan out to one Operation per source — a single OpHandle per file
         // keeps stats attribution clean and lets the progress window show
@@ -1767,13 +1853,20 @@ impl AppState {
         if targets.is_empty() {
             return false;
         }
-        let paths: Vec<NavPath> = targets.iter().map(|(p, _)| p.clone()).collect();
-        crate::clipboard::push_history(crate::clipboard::HistoryEntry {
-            kind: "delete".into(),
-            sources: paths.iter().map(|p| p.to_string()).collect(),
-            dest: None,
-            ts: crate::clipboard::now_ts(),
-        });
+        // One history entry per endpoint, each naming what became of its
+        // items — "moved to the trash" and "gone for good" must not share
+        // a row — and each written only once that half is going ahead, so
+        // a declined remote confirm leaves no delete in the history.
+        let record = |paths: &[NavPath], method: &str| {
+            let mut h = crate::clipboard::HistoryEntry::new(
+                "delete",
+                paths.iter().map(|p| p.to_string()).collect(),
+            );
+            h.method = method.into();
+            let tag = HistoryTag::of(&h);
+            crate::clipboard::push_history(h);
+            tag
+        };
 
         // Split by endpoint, three ways.
         //
@@ -1818,11 +1911,13 @@ impl AppState {
                 // the other.
                 return false;
             }
+            record(&remote_paths, crate::clipboard::DELETE_REMOTE);
             self.spawn_remote_purge(remote_targets);
             started = true;
         }
 
         if !unc.is_empty() {
+            record(&unc, crate::clipboard::DELETE_NETWORK);
             self.spawn_shell_delete(unc);
             started = true;
         }
@@ -1852,9 +1947,14 @@ impl AppState {
             self.say("delete targets resolved to nothing", true);
             return started;
         }
-        self.push_undo(UndoAction::Delete {
-            pairs: pairs.clone(),
-        });
+        let staged: Vec<NavPath> = pairs.iter().map(|(_, o)| o.clone()).collect();
+        let tag = record(&staged, crate::clipboard::DELETE_TRASH);
+        self.push_undo(
+            tag,
+            UndoAction::Delete {
+                pairs: pairs.clone(),
+            },
+        );
 
         let state = self.clone_for_worker();
         std::thread::Builder::new()
@@ -1867,19 +1967,23 @@ impl AppState {
     /// Ctrl+Shift+Delete: delete the selection for good — no `.trash`
     /// staging, no undo entry.
     ///
-    /// Always confirms, and the confirmation names every item with its
-    /// size, which for a folder means walking it. That walk is unbounded
-    /// IO, so this runs the survey on `navigator-delete-survey` and posts
-    /// [`crate::window::WMAPP_PERMANENT_DELETE_SURVEYED`] back; the dialog
-    /// and the delete itself continue from
-    /// [`Self::confirm_permanent_delete_survey`]. Same shape as the
-    /// empty-trash survey, for the same reason.
+    /// Confirms with a dialog naming the items (names only — no sizes,
+    /// like Explorer and Finder), defaulting to No, unless the selection
+    /// is nothing but empty folders: there is nothing to lose there. That
+    /// check only runs when every item is a folder on a local disk —
+    /// [`crate::props::folder_has_files`] stops at the first file, but
+    /// proving emptiness still lists every sub-folder, which over a
+    /// network or through rclone costs a round-trip each. A remote, a
+    /// share, a mapped network drive or any file in the selection skips
+    /// it and asks straight away, on this thread. The probe itself is IO,
+    /// so it runs on `navigator-delete-survey` and posts
+    /// [`crate::window::WMAPP_PERMANENT_DELETE_SURVEYED`] back.
     ///
     /// Every endpoint runs through rclone's `purge` / `deletefile` — the
     /// one path that is equally permanent on a local drive, a share and
-    /// a remote, and the file-operations invariant anyway. The shell's
-    /// delete engine (the UNC path of a normal delete) is not used here
-    /// because its prompt would make this a two-dialog delete.
+    /// a remote. The shell's delete engine (the UNC path of a normal
+    /// delete) is not used here because its prompt would make this a
+    /// two-dialog delete.
     pub fn op_permanent_delete(&self) {
         if self.in_backup("deleting") {
             return;
@@ -1897,82 +2001,71 @@ impl AppState {
             self.play(SoundEvent::Error);
             return;
         }
-        let sel = self.model.selection_snapshot();
-        let entries: Vec<navigator_core::Entry> =
-            sel.iter().filter_map(|i| self.model.get(i)).collect();
-        if entries.is_empty() {
+        let targets = self.model.selected_paths_with_kind();
+        if targets.is_empty() {
             self.say("nothing selected", false);
             return;
         }
-        let Some(hwnd) = self.hwnd() else {
+        let next_focus = self.pick_post_delete_focus();
+        let names: Vec<(String, bool)> = targets
+            .iter()
+            .map(|(p, is_dir)| (p.file_name().to_string(), *is_dir))
+            .collect();
+        let body = crate::permadelete::confirm_body(&names);
+
+        // Every target is a child of `cwd`, so one location check covers
+        // the selection.
+        let local_disk =
+            !cwd.is_remote() && !cwd.is_unc() && !navigator_fs::is_network_drive(cwd.as_path());
+        let only_folders = targets.iter().all(|(_, is_dir)| *is_dir);
+        let hwnd = self.hwnd();
+        let (true, true, Some(hwnd)) = (local_disk, only_folders, hwnd) else {
+            self.confirm_permanent_delete_survey(targets, Some(body), next_focus);
             return;
         };
-        let next_focus = self.pick_post_delete_focus();
-        let rclone = self.rclone.clone();
-        let n = entries.len();
-        self.say(
-            &format!("sizing {} {}…", n, if n == 1 { "item" } else { "items" }),
-            false,
-        );
         std::thread::Builder::new()
             .name("navigator-delete-survey".into())
             .spawn(move || {
-                let mut targets: Vec<(NavPath, bool)> = Vec::with_capacity(entries.len());
-                let mut items: Vec<crate::permadelete::SurveyedItem> =
-                    Vec::with_capacity(entries.len());
-                for e in entries {
-                    let path = cwd.join(&e.name);
-                    let is_dir = e.is_dir();
-                    let (bytes, files_inside) = if !is_dir {
-                        (Some(e.size), None)
-                    } else if path.is_remote() {
-                        // `rclone size` is the only recursive total a
-                        // remote folder offers; a listing-based walk would
-                        // be one spawn per directory.
-                        match path.rclone_arg().map(|a| rclone.size(&a)) {
-                            Some(Ok(sz)) => {
-                                (u64::try_from(sz.bytes).ok(), u64::try_from(sz.count).ok())
-                            }
-                            _ => (None, None),
-                        }
-                    } else {
-                        let stats = crate::props::compute_folder_stats(&path);
-                        (Some(stats.total_size), Some(stats.file_count))
-                    };
-                    items.push(crate::permadelete::SurveyedItem {
-                        name: e.name.clone(),
-                        is_dir,
-                        bytes,
-                        files_inside,
-                    });
-                    targets.push((path, is_dir));
-                }
-                let body = crate::permadelete::confirm_body(&items);
+                // `None` (a sub-folder couldn't be read) is not empty.
+                let all_empty = targets
+                    .iter()
+                    .all(|(p, _)| crate::props::folder_has_files(p) == Some(false));
+                let body = (!all_empty).then_some(body);
                 post_permanent_delete_survey(hwnd, targets, body, next_focus);
             })
             .expect("spawn delete-survey worker");
     }
 
-    /// UI-thread half of [`Self::op_permanent_delete`]: show the surveyed
-    /// list, defaulting to No, and on Yes spawn the worker. `next_focus`
-    /// is armed only now — armed before the dialog, a declined delete
-    /// would hand it to the next listing anywhere.
+    /// UI-thread half of [`Self::op_permanent_delete`]: show the list,
+    /// defaulting to No, and on Yes spawn the worker. `body` is `None`
+    /// when the selection was found to be only empty folders — nothing to
+    /// lose, so the delete runs without asking. `next_focus` is armed only now —
+    /// armed before the dialog, a declined delete would hand it to the
+    /// next listing anywhere.
     pub fn confirm_permanent_delete_survey(
         &self,
         targets: Vec<(NavPath, bool)>,
-        body: String,
+        body: Option<String>,
         next_focus: Option<NavPath>,
     ) {
         if targets.is_empty() {
             return;
         }
-        if !confirm_default_no(self.main_hwnd(), "Permanently delete?", &body) {
+        if let Some(body) = body
+            && !confirm_default_no(self.main_hwnd(), "Permanently delete?", &body)
+        {
             self.say("cancelled", false);
             return;
         }
         if let Some(target) = next_focus {
             *self.pending_focus.lock() = Some(target);
         }
+        let mut h = crate::clipboard::HistoryEntry::new(
+            "delete",
+            targets.iter().map(|(p, _)| p.to_string()).collect(),
+        );
+        h.method = crate::clipboard::DELETE_PERMANENT.into();
+        crate::clipboard::push_history(h);
         let state = self.clone_for_worker();
         std::thread::Builder::new()
             .name("navigator-permanent-delete".into())
@@ -2229,7 +2322,7 @@ impl AppState {
                     state
                         .undo_stack
                         .lock()
-                        .retain(|u| !matches!(u, UndoAction::Delete { .. }));
+                        .retain(|u| !matches!(u.action, UndoAction::Delete { .. }));
                     state.refresh();
                 }
             })
@@ -2446,12 +2539,7 @@ impl AppState {
     /// since the user may have moved / deleted them since the entry was
     /// recorded. Announces counts for both outcomes so keyboard users
     /// know what actually went in.
-    pub fn op_restore_from_history(&self, idx: usize) {
-        let entries = crate::clipboard::load_history();
-        let Some(entry) = entries.get(idx) else {
-            self.say("history entry no longer exists", false);
-            return;
-        };
+    pub fn op_restore_from_history(&self, entry: &crate::clipboard::HistoryEntry) {
         let (present, missing): (Vec<String>, Vec<String>) = entry
             .sources
             .iter()
@@ -2464,14 +2552,20 @@ impl AppState {
             );
             return;
         }
-        let cut = matches!(entry.kind.as_str(), "cut" | "append-cut");
+        // A pasted cut moved the items, so it re-seeds as a cut too.
+        let cut = matches!(entry.kind.as_str(), "cut" | "append-cut")
+            || (entry.kind == "paste" && entry.cut);
         let prev = crate::clipboard::load_clip();
         crate::clipboard::save_clip(&crate::clipboard::ClipFile {
             sources: present.clone(),
             cut,
             ts: crate::clipboard::now_ts(),
         });
-        self.push_undo(UndoAction::ClipChange { prev });
+        let tag = HistoryTag {
+            id: 0,
+            label: format!("Put on clipboard: {}", crate::clipboard::entry_label(entry)),
+        };
+        self.push_undo(tag, UndoAction::ClipChange { prev });
         if missing.is_empty() {
             self.say(
                 &format!("{} items restored to clipboard", present.len()),
@@ -3342,6 +3436,7 @@ impl AppState {
         let opts = self.config.read().extraction;
         let speech = self.speech.handle();
         let sound = self.sound.clone();
+        let hwnd = self.hwnd();
         let guard = self.op_guard();
         let total = targets.len();
         self.say(&format!("extracting {} archive(s)", total), false);
@@ -3349,7 +3444,18 @@ impl AppState {
             .name("navigator-extract".into())
             .spawn(move || {
                 let _guard = guard;
-                crate::extract::run_extract(targets, opts, seven_zip, speech, sound)
+                crate::extract::run_extract(
+                    targets,
+                    opts,
+                    seven_zip,
+                    speech,
+                    sound,
+                    |name, retry| {
+                        hwnd.and_then(|h| {
+                            ask_password(h, crate::password_dialog::Kind::Archive, name, retry)
+                        })
+                    },
+                )
             })
             .expect("spawn extract worker");
     }
@@ -3447,12 +3553,54 @@ impl AppState {
             std::thread::Builder::new()
                 .name("navigator-properties-drive".into())
                 .spawn(move || {
+                    // Health runs beside the volume queries rather than
+                    // after them, and the screen never waits for it: a USB
+                    // bridge can take a moment to answer, and capacity is
+                    // what the user opened this for. The body goes up with
+                    // a placeholder, and the answer replaces it in place.
+                    let health = std::thread::Builder::new()
+                        .name("navigator-drive-health".into())
+                        .spawn({
+                            let root = root.clone();
+                            move || navigator_fs::drive_health(&root)
+                        })
+                        .ok();
                     let info = navigator_fs::drive_info(&root);
                     let top = NavPath::new(&root)
                         .ok()
                         .and_then(|p| crate::props::top_level_counts(&p));
-                    let body = crate::props::format_drive_properties(&display, &info, top.as_ref());
-                    post_viewer(hwnd, title, body);
+                    let mut body =
+                        crate::props::format_drive_properties(&display, &info, top.as_ref());
+                    let wants_health = info.has_disk() && !info.is_unavailable();
+                    if !wants_health {
+                        post_viewer(hwnd, title, body);
+                        return;
+                    }
+                    let placeholder = crate::props::HEALTH_PENDING;
+                    body.push_str(placeholder);
+                    let token = crate::viewer::new_token();
+                    post_viewer_tagged(hwnd, title, body, token);
+                    let result = match health.map(|h| h.join()) {
+                        Some(Ok(r)) => r,
+                        _ => Err(navigator_fs::HealthError::Open { code: 0 }),
+                    };
+                    let (text, spoken) = crate::props::format_drive_health(&result);
+                    // A USB bridge that answers only administrators gets a
+                    // button, never an unasked-for UAC prompt.
+                    let action =
+                        matches!(result, Err(navigator_fs::HealthError::NeedsAdmin { .. }))
+                            .then(|| admin_health_action(hwnd, root.clone()));
+                    post_viewer_tail(
+                        hwnd,
+                        crate::viewer::ViewerTail {
+                            token,
+                            placeholder: placeholder.to_string(),
+                            text,
+                            spoken,
+                            action,
+                            focus: false,
+                        },
+                    );
                 })
                 .expect("spawn drive properties worker");
             return;
@@ -3817,6 +3965,9 @@ impl AppState {
         };
         let src = cwd.join(old_name);
         let dst = cwd.join(new_name);
+        let mut h = crate::clipboard::HistoryEntry::new("rename", vec![src.to_string()]);
+        h.dest = Some(dst.to_string());
+        crate::clipboard::push_history(h);
         self.set_pending_focus(dst.clone());
         self.spawn_op(Operation::Rename { src, dst });
     }
@@ -4245,19 +4396,28 @@ fn rustic_settings(c: &navigator_config::Rustic) -> RusticSettings {
     }
 }
 
-/// The rustic driver's prompter: ask on the UI thread, block until
-/// answered. Takes the whole `HwndSend` so the closure that calls it
-/// captures something `Send + Sync` rather than the bare `HWND` field.
-fn ask_password(target: HwndSend, repo: &str, retry: bool) -> Option<String> {
+/// Ask for a password on the UI thread and block until answered — the
+/// rustic driver's prompter and the extract worker's. Takes the whole
+/// `HwndSend` so the closure that calls it captures something
+/// `Send + Sync` rather than the bare `HWND` field. Never call it from
+/// the UI thread itself: `SendMessageW` to our own window would run the
+/// dialog re-entrantly inside whatever handler is on the stack.
+pub(crate) fn ask_password(
+    target: HwndSend,
+    kind: crate::password_dialog::Kind,
+    subject: &str,
+    retry: bool,
+) -> Option<String> {
     let mut req = crate::password_dialog::Request {
-        repo: repo.to_string(),
+        kind,
+        subject: subject.to_string(),
         retry,
         answer: None,
     };
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::SendMessageW(
             target.0,
-            crate::window::WMAPP_RUSTIC_PASSWORD,
+            crate::window::WMAPP_PASSWORD,
             Some(WPARAM(0)),
             Some(LPARAM(&raw mut req as isize)),
         );
@@ -4350,7 +4510,7 @@ fn post_empty_trash_survey(hwnd: HwndSend, dirs: Vec<PathBuf>, body: String, tot
 fn post_permanent_delete_survey(
     hwnd: HwndSend,
     targets: Vec<(NavPath, bool)>,
-    body: String,
+    body: Option<String>,
     next_focus: Option<NavPath>,
 ) {
     let payload = Box::into_raw(Box::new((targets, body, next_focus)));
@@ -4397,14 +4557,85 @@ fn post_space_scanned(hwnd: HwndSend, root: NavPath, outcome: SpaceScanOutcome) 
 }
 
 fn post_viewer(hwnd: HwndSend, title: String, body: String) {
-    let payload = Box::into_raw(Box::new((title, body)));
+    post_viewer_tagged(hwnd, title, body, 0);
+}
+
+/// [`post_viewer`] with a `crate::viewer::new_token` so a later
+/// [`post_viewer_tail`] can finish this body in place.
+fn post_viewer_tagged(hwnd: HwndSend, title: String, body: String, token: u64) {
+    let payload = Box::into_raw(Box::new((title, body, token)));
     unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+        if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
             Some(hwnd.0),
             crate::window::WMAPP_VIEWER_SHOW,
             WPARAM(0),
             LPARAM(payload as isize),
-        );
+        )
+        .is_err()
+        {
+            drop(Box::from_raw(payload));
+        }
+    }
+}
+
+/// The properties window's "Read health as administrator" button: runs
+/// the elevated helper on a worker (the UAC prompt blocks it, not the
+/// pump) and answers with the health section, focused, since the user just
+/// asked for it. A declined prompt offers the button again.
+fn admin_health_action(hwnd: HwndSend, root: String) -> crate::viewer::ViewerAction {
+    crate::viewer::ViewerAction {
+        label: crate::props::HEALTH_ADMIN_BUTTON.to_string(),
+        pending: crate::props::HEALTH_PENDING_ADMIN.to_string(),
+        run: Box::new(move |token, pending| {
+            let spawned = std::thread::Builder::new()
+                .name("navigator-drive-health-admin".into())
+                .spawn(move || {
+                    let (text, spoken, action) = match crate::drive_health::read_elevated(&root) {
+                        Ok(result) => {
+                            let (text, spoken) = crate::props::format_drive_health(&result);
+                            (text, spoken, None)
+                        }
+                        Err(why) => {
+                            let (text, spoken) = crate::props::format_health_not_read(&why);
+                            (text, spoken, Some(admin_health_action(hwnd, root)))
+                        }
+                    };
+                    post_viewer_tail(
+                        hwnd,
+                        crate::viewer::ViewerTail {
+                            token,
+                            placeholder: pending,
+                            text,
+                            spoken,
+                            action,
+                            focus: true,
+                        },
+                    );
+                });
+            if let Err(e) = spawned {
+                tracing::warn!("drive health admin worker: {e}");
+            }
+        }),
+    }
+}
+
+/// Replace `placeholder` at the end of the body posted with `token`.
+/// Must be posted by the thread that posted that body, after it — posts
+/// from one thread arrive in order, which is what keeps the tail from
+/// landing before the body.
+fn post_viewer_tail(hwnd: HwndSend, tail: crate::viewer::ViewerTail) {
+    let payload = Box::into_raw(Box::new(tail));
+    unsafe {
+        if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(hwnd.0),
+            crate::window::WMAPP_VIEWER_APPEND,
+            WPARAM(0),
+            LPARAM(payload as isize),
+        )
+        .is_err()
+        {
+            drop(Box::from_raw(payload));
+        }
     }
 }
 
@@ -5817,16 +6048,29 @@ impl WorkerCtx {
                 prog.skip(1);
                 continue;
             }
-            let op = Operation::Rename {
-                src: original,
-                dst: trash,
-            };
+            // A plain same-volume rename first: an rclone `moveto` is the
+            // same rename behind ~160 ms of process startup, which made a
+            // 200-item delete take half a minute. The staging dir is fresh
+            // and unique, so this can't land on top of anything. Whatever
+            // it refuses — a file in use, access denied, a folder that is
+            // really another volume mounted under this one — goes the
+            // rclone way, which keeps the distilled error report and the
+            // elevated retry for exactly the cases that need them.
             prog.begin(1);
-            let ok = self.run_op(op, &mut prog);
-            prog.end();
-            if !ok {
-                failed += 1;
+            if let Err(e) = std::fs::rename(original.as_path(), trash.as_path()) {
+                tracing::debug!(
+                    "trash rename {:?} failed ({e}); retrying through rclone",
+                    original.to_string()
+                );
+                let op = Operation::Rename {
+                    src: original,
+                    dst: trash,
+                };
+                if !self.run_op(op, &mut prog) {
+                    failed += 1;
+                }
             }
+            prog.end();
         }
         prog.finish(failed == 0);
         self.play_outcome(prog.cancelled(), failed > 0, SoundEvent::DeleteDone);

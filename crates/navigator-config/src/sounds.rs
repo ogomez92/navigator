@@ -57,6 +57,9 @@ pub enum SoundEvent {
     HotspotSet,
     UploadDone,
     ScanDone,
+    /// A worker is blocked on a password box (encrypted archive, locked
+    /// backup) — the cue that an operation is waiting, not hung.
+    PasswordPrompt,
     Cancelled,
     Error,
 }
@@ -64,7 +67,7 @@ pub enum SoundEvent {
 impl SoundEvent {
     /// Every event, in the order the Options page lists them (roughly:
     /// lifecycle, navigation, clipboard, operations, outcomes).
-    pub const ALL: [SoundEvent; 27] = [
+    pub const ALL: [SoundEvent; 28] = [
         SoundEvent::Startup,
         SoundEvent::Navigate,
         SoundEvent::NavigateUp,
@@ -90,6 +93,7 @@ impl SoundEvent {
         SoundEvent::HotspotSet,
         SoundEvent::UploadDone,
         SoundEvent::ScanDone,
+        SoundEvent::PasswordPrompt,
         SoundEvent::Cancelled,
         SoundEvent::Error,
     ];
@@ -123,6 +127,7 @@ impl SoundEvent {
             SoundEvent::HotspotSet => "hotspot_set",
             SoundEvent::UploadDone => "upload_done",
             SoundEvent::ScanDone => "scan_done",
+            SoundEvent::PasswordPrompt => "password_prompt",
             SoundEvent::Cancelled => "cancelled",
             SoundEvent::Error => "error",
         }
@@ -156,6 +161,7 @@ impl SoundEvent {
             SoundEvent::HotspotSet => "Hotspot saved",
             SoundEvent::UploadDone => "Remote upload finished",
             SoundEvent::ScanDone => "Space scan finished",
+            SoundEvent::PasswordPrompt => "Password requested",
             SoundEvent::Cancelled => "Operation cancelled",
             SoundEvent::Error => "Operation failed",
         }

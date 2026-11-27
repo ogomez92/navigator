@@ -33,6 +33,8 @@ pub const SHELL_OP_PREFIX: &str = "navigator-shellop-";
 pub const ELEVATED_LOG_PREFIX: &str = "navigator-elevated-";
 /// The JSON an elevated drive-users scan hands back to its parent.
 pub const DRIVE_USERS_PREFIX: &str = "navigator-driveusers-";
+/// The JSON an elevated drive-health read hands back to its parent.
+pub const DRIVE_HEALTH_PREFIX: &str = "navigator-drivehealth-";
 /// robocopy's `/UNILOG` files. Defined by the driver that writes them —
 /// it lives in another crate — and re-exported so this list stays the one
 /// place every prefix is named.
@@ -41,12 +43,13 @@ pub const ROBOCOPY_LOG_PREFIX: &str = navigator_rclone::robocopy::LOG_PREFIX;
 /// as robocopy's log: named by the driver, listed here.
 pub const RUSTIC_GLOB_PREFIX: &str = navigator_rclone::rustic::GLOB_PREFIX;
 
-const PREFIXES: [&str; 6] = [
+const PREFIXES: [&str; 7] = [
     FILES_FROM_PREFIX,
     SHELL_OP_PREFIX,
     ELEVATED_LOG_PREFIX,
     ROBOCOPY_LOG_PREFIX,
     DRIVE_USERS_PREFIX,
+    DRIVE_HEALTH_PREFIX,
     RUSTIC_GLOB_PREFIX,
 ];
 

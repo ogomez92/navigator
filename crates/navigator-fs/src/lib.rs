@@ -15,11 +15,13 @@ use navigator_core::{Entry, EntryKind, Error, FileTime, NavPath, Result};
 
 mod bus;
 mod eject;
+mod health;
 pub use bus::{DriveConnection, UsbLink, UsbSpeed, drive_connection};
 pub use eject::{
     DriveUser, EjectFailure, MAX_PATHS_PER_PROCESS, eject_volume, is_elevated,
     processes_using_drive,
 };
+pub use health::{HealthError, NvmeHealth, drive_health};
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE,
 };
@@ -295,6 +297,20 @@ pub fn list_drives() -> Vec<Entry> {
     out
 }
 
+/// Is `path` on a mapped network drive (`Z:` pointing at a share)? A UNC
+/// path is plainly remote by its spelling; a drive letter isn't, and this
+/// is the one call that tells. Constant-time — `GetDriveTypeW` reads the
+/// mapping, it does not reach the server.
+pub fn is_network_drive(path: &std::path::Path) -> bool {
+    let Some(root) = path.ancestors().last() else {
+        return false;
+    };
+    let root = format!("{}\\", root.to_string_lossy().trim_end_matches(['\\', '/']));
+    let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    let _quiet = ErrorModeGuard::new();
+    unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_REMOTE }
+}
+
 /// Human word for a `GetDriveTypeW` result. Shared by [`list_drives`] and
 /// [`drive_info`] so the This PC row and the properties screen can't drift
 /// into calling the same volume two different things.
@@ -418,6 +434,12 @@ impl DriveInfo {
     /// share. Lets the UI say so instead of rendering a screen of zeroes.
     pub fn is_unavailable(&self) -> bool {
         !self.volume_info_ok && self.space.is_none()
+    }
+
+    /// True for fixed and removable drives — the ones with a local disk
+    /// behind them that [`drive_health`] can ask.
+    pub fn has_disk(&self) -> bool {
+        matches!(self.drive_type, DRIVE_FIXED | DRIVE_REMOVABLE)
     }
 }
 

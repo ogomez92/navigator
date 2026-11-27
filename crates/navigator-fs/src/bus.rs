@@ -163,7 +163,7 @@ impl UsbLink {
     }
 }
 
-fn bus_word(bus: i32) -> &'static str {
+pub(crate) fn bus_word(bus: i32) -> &'static str {
     match bus {
         b if b == BusTypeUsb => "USB",
         b if b == BusTypeNvme => "NVMe",
@@ -220,7 +220,7 @@ pub fn drive_connection(root: &str) -> Option<DriveConnection> {
 }
 
 /// `(bus type, "Vendor Product")` from `IOCTL_STORAGE_QUERY_PROPERTY`.
-fn device_descriptor(h: &Handle) -> Option<(i32, String)> {
+pub(crate) fn device_descriptor(h: &Handle) -> Option<(i32, String)> {
     let query = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageDeviceProperty,
         QueryType: PropertyStandardQuery,

@@ -989,15 +989,17 @@ pub fn snapshot_id_of(row: &str) -> Option<&str> {
     (id.len() >= 4 && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit())).then_some(id)
 }
 
-/// The name a snapshot gets as a row: `2026-10-22 10:13 Documents [daily] 4f13f557`.
+/// The name a snapshot gets as a row: `Documents [daily] 2026-10-22 10:13 4f13f557`.
 ///
-/// Read left to right, so it leads with what a person picks a backup by —
-/// when — then what it holds, its tags, and ends with the id, which is the
-/// only part rustic is ever given ([`snapshot_id_of`]). Date-first also
-/// makes the default name sort chronological. `host` is added only when a
-/// repository holds more than one machine's backups.
+/// Read left to right: what it holds and its tags, then when, and it ends
+/// with the id, which is the only part rustic is ever given
+/// ([`snapshot_id_of`]). Name-first makes the default name sort group a
+/// repository's backups by what they hold, chronological within each group;
+/// the Modified column (the snapshot time) sorts the whole list by date.
+/// `host` is added only when a repository holds more than one machine's
+/// backups.
 pub fn snapshot_row_name(s: &Snapshot, show_host: bool) -> String {
-    let mut parts: Vec<String> = vec![s.time.get(..16).unwrap_or(&s.time).replace('T', " ")];
+    let mut parts: Vec<String> = Vec::new();
     let what = if !s.label.is_empty() {
         s.label.clone()
     } else {
@@ -1016,6 +1018,7 @@ pub fn snapshot_row_name(s: &Snapshot, show_host: bool) -> String {
     if show_host && !s.hostname.is_empty() {
         parts.push(format!("@{}", s.hostname));
     }
+    parts.push(s.time.get(..16).unwrap_or(&s.time).replace('T', " "));
     parts.push(s.id.get(..8).unwrap_or(&s.id).to_string());
     // The name becomes one path component and is shown with ` › ` between
     // levels, so neither a separator nor that arrow may appear inside it.
@@ -1443,19 +1446,19 @@ mod tests {
     }
 
     #[test]
-    fn row_name_leads_with_time_and_ends_with_the_id() {
+    fn row_name_leads_with_the_name_then_time_and_ends_with_the_id() {
         let mut s = snap(
             "2026-10-22T10:13:23.0410089+02:00",
             &[r"C:\Users\me\Documents"],
         );
         assert_eq!(
             snapshot_row_name(&s, false),
-            "2026-10-22 10:13 Documents 4f13f557"
+            "Documents 2026-10-22 10:13 4f13f557"
         );
         s.tags = vec!["daily".into(), "x".into()];
         assert_eq!(
             snapshot_row_name(&s, true),
-            "2026-10-22 10:13 Documents [daily, x] @DESKTOP 4f13f557"
+            "Documents [daily, x] @DESKTOP 2026-10-22 10:13 4f13f557"
         );
         assert_eq!(
             snapshot_id_of(&snapshot_row_name(&s, true)),
@@ -1464,10 +1467,14 @@ mod tests {
         s.label = "game/saves › x".into();
         assert_eq!(
             snapshot_row_name(&s, false),
-            "2026-10-22 10:13 game-saves > x [daily, x] 4f13f557"
+            "game-saves > x [daily, x] 2026-10-22 10:13 4f13f557"
         );
+        s.label.clear();
+        s.paths.clear();
+        s.tags.clear();
+        assert_eq!(snapshot_row_name(&s, false), "2026-10-22 10:13 4f13f557");
         assert_eq!(snapshot_id_of("4f13f557"), Some("4f13f557"));
-        assert_eq!(snapshot_id_of("2026-10-22 10:13 notes"), None);
+        assert_eq!(snapshot_id_of("notes 2026-10-22 10:13"), None);
     }
 
     #[test]

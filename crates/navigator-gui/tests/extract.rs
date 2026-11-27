@@ -54,7 +54,8 @@ fn run(targets: Vec<NavPath>, opts: Extraction, seven_zip: PathBuf) {
     // real config. No sound files are mapped there, so `play` is a no-op.
     let sound =
         navigator_gui::sound::SoundPlayer::start(navigator_config::ConfigHandle::load_or_default());
-    extract::run_extract(targets, opts, seven_zip, tx, sound);
+    // No archive here is encrypted; a prompt would be a bug, so answer None.
+    extract::run_extract(targets, opts, seven_zip, tx, sound, |_, _| None);
 }
 
 #[test]

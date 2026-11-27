@@ -573,10 +573,80 @@ fn sweep_label(target: &NavPath, roots: &[NavPath]) -> String {
     target.file_name().to_string()
 }
 
+/// What a 7z run's stderr says about the archive's password.
+///
+/// Every 7z call runs with a **null stdin**, so a password prompt reads
+/// EOF and 7z gives up with `Break signaled` (exit 255) instead of waiting
+/// forever on a console nobody can see — which is how an encrypted
+/// archive used to hang the extract worker. A password 7z was handed on
+/// the command line and refused shows up as `Wrong password` in one of
+/// two shapes: `Cannot open encrypted archive. Wrong password?` when the
+/// headers are encrypted (fails at open, before writing anything), and
+/// `ERROR: Wrong password : <entry>` per file when only the contents are
+/// (fails after creating each output file, empty). 7z's console messages
+/// are not localised, so matching on them is stable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordState {
+    /// No password trouble; any failure is something else.
+    Fine,
+    /// 7z wanted a password and had none (it tried to prompt).
+    Needed,
+    /// The password 7z was given was refused.
+    Wrong,
+}
+
+pub fn password_state(stderr: &str) -> PasswordState {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("wrong password") {
+        PasswordState::Wrong
+    } else if lower.contains("break signaled") || lower.contains("enter password") {
+        PasswordState::Needed
+    } else {
+        PasswordState::Fine
+    }
+}
+
+/// Whether a `7z l -slt` listing marks any entry as encrypted
+/// (`Encrypted = +`). That is the only warning a contents-only-encrypted
+/// archive gives before extraction: its headers list without a password.
+pub fn listing_is_encrypted(stdout: &str) -> bool {
+    stdout.lines().any(|l| l.trim() == "Encrypted = +")
+}
+
+/// The `-p` switch for 7z, or `None` to pass no password at all.
+///
+/// An empty answer is still passed as `-p` — 7z reads that as "prompt",
+/// which the null stdin turns into [`PasswordState::Needed`], so an empty
+/// password is simply asked for again instead of being mistaken for none.
+fn password_arg(password: Option<&str>) -> Option<String> {
+    password.map(|p| format!("-p{}", p))
+}
+
+/// Result of listing one archive.
+struct Listing {
+    top_count: usize,
+    /// The single top-level name, when there is exactly one.
+    only_top: Option<String>,
+    encrypted: bool,
+}
+
+/// Why an archive was not extracted.
+enum Outcome {
+    Extracted,
+    /// The user cancelled the password prompt.
+    Skipped,
+    Failed,
+}
+
 /// Extract every entry in `sources` using `seven_zip`, each one into its
 /// own parent directory — so a list swept out of a folder tree unpacks in
 /// place. Reports progress (`extracting file X of Y: name`) via `speech`
 /// and announces a final summary.
+///
+/// An encrypted archive calls `ask(archive_name, retry)` for a password,
+/// which blocks until the user answers (`None` = cancelled: the archive is
+/// skipped, the rest carry on). The last password that worked is tried
+/// first on each following archive, so a batch from one source asks once.
 ///
 /// On per-archive success and `opts.delete_when_extracted`, removes the
 /// archive *and the rest of its volume set* (see [`volume_set`]).
@@ -590,118 +660,223 @@ pub fn run_extract(
     seven_zip: PathBuf,
     speech: Sender<Utterance>,
     sound: crate::sound::SoundPlayer,
+    ask: impl Fn(&str, bool) -> Option<String>,
 ) {
     let total = sources.len();
     let mut ok = 0usize;
     let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut remembered: Option<String> = None;
+
+    let say = |text: String, interrupt: bool| {
+        let _ = speech.try_send(Utterance { text, interrupt });
+    };
 
     for (i, src) in sources.iter().enumerate() {
         let label = src.file_name().to_string();
-        let _ = speech.try_send(Utterance {
-            text: format!("extracting file {} of {}: {}", i + 1, total, label),
-            interrupt: false,
-        });
-
-        let archive_path = src.as_path().to_path_buf();
-        let parent = src
-            .parent()
-            .map(|p| p.as_path().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
-
-        let top_count = match list_top_level_count(&seven_zip, &archive_path) {
-            Ok(n) => n,
-            Err(e) => {
-                warn!("7z list {:?}: {}", archive_path, e);
-                let _ = speech.try_send(Utterance {
-                    text: format!("listing {} failed", label),
-                    interrupt: true,
-                });
-                failed += 1;
-                continue;
-            }
-        };
-
-        let raw_dest = decide_dest(&archive_path, &parent, top_count, opts.create_folder);
-        // Only dedupe when we're creating a wrapper folder; extracting
-        // straight into the cwd would otherwise spawn endless dupes.
-        let wrapping = raw_dest != parent;
-        let dest = if wrapping {
-            unique_dest(raw_dest)
-        } else {
-            raw_dest
-        };
-
-        if wrapping && let Err(e) = std::fs::create_dir_all(&dest) {
-            warn!("create_dir_all {:?}: {}", dest, e);
-            let _ = speech.try_send(Utterance {
-                text: format!("can't create folder for {}", label),
-                interrupt: true,
-            });
-            failed += 1;
-            continue;
-        }
-
-        let mut cmd = Command::new(&seven_zip);
-        cmd.arg("x")
-            .arg("-y")
-            .arg(format!("-o{}", dest.display()))
-            .arg("--")
-            .arg(&archive_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        no_console(&mut cmd);
-        let status = run_child(&mut cmd);
-
-        match status {
-            Ok(s) if s.success() => {
-                ok += 1;
-                if opts.delete_when_extracted {
-                    // Delete the whole volume set, not just the file 7z
-                    // was pointed at — see `volume_set`.
-                    for victim in purge_targets(&archive_path) {
-                        if let Err(e) = std::fs::remove_file(&victim) {
-                            warn!("delete {:?}: {}", victim, e);
-                            let _ = speech.try_send(Utterance {
-                                text: format!("extracted {} but couldn't delete archive", label),
-                                interrupt: true,
-                            });
-                        }
-                    }
-                }
-            }
-            Ok(s) => {
-                warn!("7z exit {} for {:?}", s.code().unwrap_or(-1), archive_path);
-                failed += 1;
-                let _ = speech.try_send(Utterance {
-                    text: format!("extracting {} failed", label),
-                    interrupt: true,
-                });
-            }
-            Err(e) => {
-                warn!("7z spawn: {}", e);
-                failed += 1;
-                let _ = speech.try_send(Utterance {
-                    text: format!("7z failed to start: {}", e),
-                    interrupt: true,
-                });
+        say(
+            format!("extracting file {} of {}: {}", i + 1, total, label),
+            false,
+        );
+        let outcome = extract_one(src, &label, &opts, &seven_zip, &say, &ask, &mut remembered);
+        match outcome {
+            Outcome::Extracted => ok += 1,
+            Outcome::Failed => failed += 1,
+            Outcome::Skipped => {
+                skipped += 1;
+                say(format!("skipped {}: no password", label), true);
             }
         }
     }
 
-    sound.play(if failed == 0 {
-        navigator_config::SoundEvent::ExtractDone
-    } else {
+    sound.play(if failed > 0 {
         navigator_config::SoundEvent::Error
-    });
-    let summary = if failed == 0 {
-        format!("extracted {} of {}", ok, total)
+    } else if ok == 0 && skipped > 0 {
+        navigator_config::SoundEvent::Cancelled
     } else {
-        format!("extracted {} of {}, {} failed", ok, total, failed)
-    };
-    let _ = speech.try_send(Utterance {
-        text: summary,
-        interrupt: failed > 0,
+        navigator_config::SoundEvent::ExtractDone
     });
+    let mut summary = format!("extracted {} of {}", ok, total);
+    if failed > 0 {
+        summary.push_str(&format!(", {} failed", failed));
+    }
+    if skipped > 0 {
+        summary.push_str(&format!(", {} skipped", skipped));
+    }
+    say(summary, failed > 0);
+}
+
+/// One archive: list it (asking for a password if its headers are
+/// encrypted), pick the destination, extract (asking again while the
+/// password is refused), then purge.
+fn extract_one(
+    src: &NavPath,
+    label: &str,
+    opts: &Extraction,
+    seven_zip: &Path,
+    say: &impl Fn(String, bool),
+    ask: &impl Fn(&str, bool) -> Option<String>,
+    remembered: &mut Option<String>,
+) -> Outcome {
+    let archive_path = src.as_path().to_path_buf();
+    let parent = src
+        .parent()
+        .map(|p| p.as_path().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let mut password = remembered.clone();
+    // Whether `password` was typed for *this* archive. A remembered one
+    // that fails is not the user's mistake, so the prompt must not say
+    // "not accepted" about it.
+    let mut typed = false;
+
+    let listing = loop {
+        match list_archive(seven_zip, &archive_path, password.as_deref()) {
+            Ok(Ok(l)) => break l,
+            Ok(Err(PasswordState::Fine)) | Err(_) => {
+                say(format!("listing {} failed", label), true);
+                return Outcome::Failed;
+            }
+            Ok(Err(_needs_or_wrong)) => {
+                let Some(p) = ask(label, typed) else {
+                    return Outcome::Skipped;
+                };
+                password = Some(p);
+                typed = true;
+            }
+        }
+    };
+
+    // Contents-only encryption lists fine without a password; ask now
+    // rather than let 7z create every output file empty first.
+    if listing.encrypted && password.is_none() {
+        let Some(p) = ask(label, false) else {
+            return Outcome::Skipped;
+        };
+        password = Some(p);
+        typed = true;
+    }
+
+    let mut raw_dest = decide_dest(
+        &archive_path,
+        &parent,
+        listing.top_count,
+        opts.create_folder,
+    );
+    // A refused password on contents-only encryption still makes 7z
+    // create each output file — empty, and under `-y` *over* whatever had
+    // that name. So an encrypted archive never unpacks straight onto an
+    // existing entry: it gets a fresh wrapper, and a wrong password can
+    // only blank files we created (and then remove).
+    if raw_dest == parent
+        && listing.encrypted
+        && listing
+            .only_top
+            .as_ref()
+            .is_some_and(|n| std::fs::symlink_metadata(parent.join(n)).is_ok())
+    {
+        raw_dest = parent.join(archive_stem(&archive_path));
+    }
+    // Only dedupe when we're creating a wrapper folder; extracting
+    // straight into the cwd would otherwise spawn endless dupes.
+    let wrapping = raw_dest != parent;
+    let dest = if wrapping {
+        unique_dest(raw_dest)
+    } else {
+        raw_dest
+    };
+    // What a refused password leaves behind and we may remove: the wrapper
+    // folder (fresh by construction), or the single top-level entry when
+    // it did not exist before. Something already there is never touched.
+    let debris: Option<PathBuf> = if wrapping {
+        Some(dest.clone())
+    } else {
+        listing
+            .only_top
+            .as_ref()
+            .map(|n| dest.join(n))
+            .filter(|p| std::fs::symlink_metadata(p).is_err())
+    };
+
+    loop {
+        if wrapping && let Err(e) = std::fs::create_dir_all(&dest) {
+            warn!("create_dir_all {:?}: {}", dest, e);
+            say(format!("can't create folder for {}", label), true);
+            return Outcome::Failed;
+        }
+
+        let mut cmd = Command::new(seven_zip);
+        cmd.arg("x").arg("-y").arg(format!("-o{}", dest.display()));
+        if let Some(p) = password_arg(password.as_deref()) {
+            cmd.arg(p);
+        }
+        cmd.arg("--")
+            .arg(&archive_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        no_console(&mut cmd);
+
+        let out = match run_child_output(&mut cmd) {
+            Ok(o) => o,
+            Err(e) => {
+                warn!("7z spawn: {}", e);
+                say(format!("7z failed to start: {}", e), true);
+                return Outcome::Failed;
+            }
+        };
+
+        if out.status.success() {
+            if password.is_some() {
+                *remembered = password;
+            }
+            if opts.delete_when_extracted {
+                // Delete the whole volume set, not just the file 7z was
+                // pointed at — see `volume_set`.
+                for victim in purge_targets(&archive_path) {
+                    if let Err(e) = std::fs::remove_file(&victim) {
+                        warn!("delete {:?}: {}", victim, e);
+                        say(
+                            format!("extracted {} but couldn't delete archive", label),
+                            true,
+                        );
+                    }
+                }
+            }
+            return Outcome::Extracted;
+        }
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        warn!(
+            "7z exit {} for {:?}",
+            out.status.code().unwrap_or(-1),
+            archive_path
+        );
+        if password_state(&stderr) == PasswordState::Fine {
+            say(format!("extracting {} failed", label), true);
+            return Outcome::Failed;
+        }
+        // A refused password leaves one empty file per entry it reached.
+        if let Some(d) = &debris {
+            remove_debris(d);
+        }
+        let Some(p) = ask(label, typed) else {
+            return Outcome::Skipped;
+        };
+        password = Some(p);
+        typed = true;
+    }
+}
+
+fn remove_debris(path: &Path) {
+    let r = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(_) => return,
+    };
+    if let Err(e) = r {
+        warn!("remove {:?} after a refused password: {}", path, e);
+    }
 }
 
 /// Pick the `.zip` path produced when compressing `src`. The name is the
@@ -803,7 +978,9 @@ pub fn run_zip(
     for input in &plan.inputs {
         cmd.arg(input);
     }
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     no_console(&mut cmd);
 
     match run_child(&mut cmd) {
@@ -833,21 +1010,51 @@ pub fn run_zip(
     }
 }
 
-fn list_top_level_count(seven_zip: &Path, archive: &Path) -> std::io::Result<usize> {
+/// `7z l -slt -ba` the archive. `Ok(Err(state))` is a password problem
+/// (headers encrypted and no password, or the wrong one); `Ok(Err(Fine))`
+/// is any other failure.
+fn list_archive(
+    seven_zip: &Path,
+    archive: &Path,
+    password: Option<&str>,
+) -> std::io::Result<Result<Listing, PasswordState>> {
     let mut cmd = Command::new(seven_zip);
-    cmd.arg("l")
-        .arg("-slt")
-        .arg("-ba")
-        .arg("--")
+    cmd.arg("l").arg("-slt").arg("-ba");
+    if let Some(p) = password_arg(password) {
+        cmd.arg(p);
+    }
+    cmd.arg("--")
         .arg(archive)
-        .stderr(Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     no_console(&mut cmd);
-    cmd.stdout(Stdio::piped());
+    let out = run_child_output(&mut cmd)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        warn!(
+            "7z list exit {} for {:?}",
+            out.status.code().unwrap_or(-1),
+            archive
+        );
+        return Ok(Err(password_state(&stderr)));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (top_count, only_top) = parse_top_level_count(&stdout);
+    Ok(Ok(Listing {
+        top_count,
+        only_top,
+        encrypted: listing_is_encrypted(&stdout),
+    }))
+}
+
+/// [`run_child`], collecting whatever pipes the caller set up.
+/// `wait_with_output` drains stdout and stderr concurrently, so a chatty
+/// 7z can't deadlock on a full pipe.
+fn run_child_output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
     let child = cmd.spawn()?;
     navigator_rclone::kill_child_with_process(&child);
-    let out = child.wait_with_output()?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    Ok(parse_top_level_count(&stdout).0)
+    child.wait_with_output()
 }
 
 /// Spawn `cmd` and wait for it, first tying the child to the process-wide
@@ -1388,5 +1595,119 @@ Size = 0
             "expected suffix ` (1)`, got {:?}",
             result,
         );
+    }
+    #[test]
+    fn password_state_reads_7z_stderr() {
+        // Verbatim 7-Zip 26.04 stderr, stdin null.
+        assert_eq!(
+            password_state("\n\nBreak signaled\n"),
+            PasswordState::Needed
+        );
+        assert_eq!(
+            password_state("\nERROR: C:\\x.rar : Cannot open encrypted archive. Wrong password?\n"),
+            PasswordState::Wrong
+        );
+        assert_eq!(
+            password_state("Sub items Errors: 2\nERROR: Wrong password : a.txt\n"),
+            PasswordState::Wrong
+        );
+        assert_eq!(
+            password_state("ERROR: Data Error : a.txt\n"),
+            PasswordState::Fine
+        );
+        assert_eq!(password_state(""), PasswordState::Fine);
+    }
+
+    #[test]
+    fn listing_is_encrypted_needs_the_plus_flag() {
+        assert!(listing_is_encrypted("Path = a.txt\nEncrypted = +\n"));
+        assert!(!listing_is_encrypted("Path = a.txt\nEncrypted = -\n"));
+        assert!(!listing_is_encrypted("Path = a.txt\nSize = 3\n"));
+    }
+
+    /// Real 7z, no GUI: an encrypted archive must ask instead of hanging,
+    /// a refused password must ask again and leave nothing behind, and an
+    /// existing file under the archive's single top-level name must
+    /// survive a wrong password. Skipped when 7z isn't installed.
+    #[test]
+    fn an_encrypted_archive_asks_and_never_clobbers() {
+        use std::cell::RefCell;
+        let Some(sz) = find_7z() else {
+            eprintln!("7z not found; skipping");
+            return;
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "secret contents").unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let archive = work.join("enc.zip");
+        let mut c = Command::new(&sz);
+        c.current_dir(&src)
+            .args(["a", "-tzip", "-y", "-psecret"])
+            .arg(&archive)
+            .arg("a.txt")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        assert!(c.status().unwrap().success());
+        // A pre-existing file with the archive's single top-level name.
+        std::fs::write(work.join("a.txt"), "precious").unwrap();
+
+        let opts = Extraction {
+            delete_when_extracted: false,
+            create_folder: true,
+        };
+        let asks: RefCell<Vec<bool>> = RefCell::new(Vec::new());
+        let answers = RefCell::new(vec!["nope".to_string(), "secret".to_string()]);
+        let ask = |_: &str, retry: bool| {
+            asks.borrow_mut().push(retry);
+            let mut a = answers.borrow_mut();
+            if a.is_empty() {
+                None
+            } else {
+                Some(a.remove(0))
+            }
+        };
+        let mut remembered = None;
+        let out = extract_one(
+            &NavPath::new(&archive).unwrap(),
+            "enc.zip",
+            &opts,
+            &sz,
+            &|_, _| {},
+            &ask,
+            &mut remembered,
+        );
+        assert!(matches!(out, Outcome::Extracted));
+        // First ask is fresh, second says the typed one was refused.
+        assert_eq!(*asks.borrow(), vec![false, true]);
+        assert_eq!(remembered.as_deref(), Some("secret"));
+        assert_eq!(
+            std::fs::read_to_string(work.join("a.txt")).unwrap(),
+            "precious"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("enc").join("a.txt")).unwrap(),
+            "secret contents"
+        );
+        // The wrong attempt's wrapper was removed, not left as `enc (1)`.
+        assert!(!work.join("enc (1)").exists());
+
+        // Cancelling the prompt skips without leaving debris.
+        std::fs::remove_dir_all(work.join("enc")).unwrap();
+        let mut none = None;
+        let out = extract_one(
+            &NavPath::new(&archive).unwrap(),
+            "enc.zip",
+            &opts,
+            &sz,
+            &|_, _| {},
+            &|_: &str, _| None,
+            &mut none,
+        );
+        assert!(matches!(out, Outcome::Skipped));
+        assert!(!work.join("enc").exists());
     }
 }

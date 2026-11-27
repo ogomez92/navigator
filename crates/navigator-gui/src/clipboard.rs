@@ -40,15 +40,84 @@ pub struct ClipFile {
     pub ts: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HistoryEntry {
-    /// "copy" | "cut" | "append-copy" | "append-cut" | "paste" | "delete".
+    /// "copy" | "cut" | "append-copy" | "append-cut" | "paste" | "delete" |
+    /// "rename" | "undo".
     pub kind: String,
     pub sources: Vec<String>,
-    /// Destination folder for `paste`; `None` otherwise.
+    /// Destination folder for `paste`, the new path for `rename`; `None`
+    /// otherwise.
     #[serde(default)]
     pub dest: Option<String>,
     pub ts: u64,
+    /// Ties the entry to this session's undo stack, which is how the ops
+    /// window knows whether it can still be undone without stat-ing a
+    /// single file. 0 = written by a build that predates ids.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub id: u64,
+    /// Paste: the clipboard was a cut, so the items were moved.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cut: bool,
+    /// Delete: where the items went — [`DELETE_TRASH`] and friends.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub method: String,
+    /// Undo: the label of the operation it reversed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub undid: String,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Delete methods recorded in [`HistoryEntry::method`].
+pub const DELETE_TRASH: &str = "trash";
+pub const DELETE_PERMANENT: &str = "permanent";
+pub const DELETE_NETWORK: &str = "network";
+pub const DELETE_REMOTE: &str = "remote";
+
+impl HistoryEntry {
+    /// A fresh entry stamped with the current time and a new id.
+    pub fn new(kind: &str, sources: Vec<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            sources,
+            ts: now_ts(),
+            id: new_id(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Process-unique, and unique across instances sharing the history file
+/// for any practical purpose: seeded from the clock, then counted.
+fn new_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1)
+        | 1;
+    let _ = NEXT.compare_exchange(0, seed, Ordering::Relaxed, Ordering::Relaxed);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether an entry can still be undone from this session. Answered from
+/// the in-memory undo stack, never from the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndoStatus {
+    /// Still on the undo stack.
+    CanUndo,
+    /// Undone this session (by Ctrl+Z or from the ops window).
+    Undone,
+    /// Never undoable, from an earlier session, or pushed off the stack.
+    No,
 }
 
 pub fn clip_path() -> PathBuf {
@@ -172,34 +241,25 @@ fn write_history_entry(entry: HistoryEntry) {
     }
 }
 
-/// Multi-line detail view of a history entry. Shown in the ops history
-/// window's bottom pane when the user highlights a row. Kind-specific:
-/// paste shows from → to + counts; copy/cut echo the action + sources;
-/// delete shows the doomed paths. Large selections get a head-only
-/// listing with a count tail so the pane doesn't turn into a dump of
-/// ten thousand lines for a big batch.
-pub fn entry_details(e: &HistoryEntry) -> String {
-    const HEAD: usize = 50;
-    let n = e.sources.len();
-    let verb = match e.kind.as_str() {
-        "copy" => "Copy",
-        "cut" => "Cut",
-        "append-copy" => "Append to copy clipboard",
-        "append-cut" => "Append to cut clipboard",
-        "paste" => "Paste",
-        "delete" => "Delete",
-        other => other,
-    };
+/// How many paths the detail pane lists before it gives a count instead.
+/// High enough that "what exactly did I delete?" is answered in full for
+/// any ordinary selection; a cap at all only so a 50k-file batch doesn't
+/// turn the pane into a multi-megabyte edit control.
+pub const DETAIL_HEAD: usize = 1000;
 
+/// Multi-line detail view of a history entry. Shown in the ops history
+/// window's bottom pane when the user highlights a row: what was done,
+/// where the items went, whether it can still be undone (and if not,
+/// why), then every path the operation touched up to [`DETAIL_HEAD`].
+/// Pure — `status` comes from the in-memory undo stack, nothing here
+/// touches the disk.
+pub fn entry_details(e: &HistoryEntry, status: UndoStatus) -> String {
+    let n = e.sources.len();
     let mut s = String::new();
-    s.push_str(&format!("Operation: {}\n", verb));
+    s.push_str(&format!("Operation: {}\n", operation_line(e)));
     s.push_str(&format!("When:      {}\n", format_ts(e.ts)));
+    s.push_str(&format!("Undo:      {}\n", undo_line(e, status)));
     s.push_str(&format!("Items:     {}\n", n));
-    if e.kind == "paste"
-        && let Some(dst) = e.dest.as_deref()
-    {
-        s.push_str(&format!("Dest:      {}\n", dst));
-    }
     // Source roots — one line summarising which directories the op
     // touched. Dedup so a batch of 50 files from one folder still shows
     // one entry, and heterogeneous drives both show up without
@@ -208,22 +268,103 @@ pub fn entry_details(e: &HistoryEntry) -> String {
     if !roots.is_empty() {
         s.push_str(&format!("From:      {}\n", roots.join(", ")));
     }
+    match e.kind.as_str() {
+        "paste" => {
+            if let Some(dst) = e.dest.as_deref() {
+                s.push_str(&format!("Dest:      {}\n", dst));
+            }
+        }
+        "rename" => {
+            if let Some(dst) = e.dest.as_deref() {
+                s.push_str(&format!("New name:  {}\n", dst));
+            }
+        }
+        "delete" if e.method == DELETE_TRASH => {
+            if let Some(t) = trash_location(e) {
+                s.push_str(&format!("Now in:    {}\n", t));
+            }
+        }
+        _ => {}
+    }
 
     let header = match e.kind.as_str() {
-        "paste" => "\nSources:\n",
+        "paste" if e.cut => "\nMoved:\n",
+        "paste" => "\nCopied:\n",
         "delete" => "\nDeleted:\n",
+        "rename" => "\nRenamed:\n",
         _ => "\nPaths:\n",
     };
     s.push_str(header);
-    for p in e.sources.iter().take(HEAD) {
+    for p in e.sources.iter().take(DETAIL_HEAD) {
         s.push_str("  ");
         s.push_str(p);
         s.push('\n');
     }
-    if n > HEAD {
-        s.push_str(&format!("  … {} more not shown\n", n - HEAD));
+    if n > DETAIL_HEAD {
+        s.push_str(&format!("  … {} more not shown\n", n - DETAIL_HEAD));
     }
     s
+}
+
+/// The "Operation:" line: the verb plus, where it matters, what became of
+/// the items — whether a delete can be got back is the first thing
+/// someone reading this needs.
+fn operation_line(e: &HistoryEntry) -> String {
+    match e.kind.as_str() {
+        "copy" => "Copy to clipboard".into(),
+        "cut" => "Cut to clipboard".into(),
+        "append-copy" => "Append to copy clipboard".into(),
+        "append-cut" => "Append to cut clipboard".into(),
+        "paste" if e.cut => "Paste (move)".into(),
+        "paste" => "Paste (copy)".into(),
+        "rename" => "Rename".into(),
+        "undo" if e.undid.is_empty() => "Undo".into(),
+        "undo" => format!("Undo of: {}", e.undid),
+        "delete" => match e.method.as_str() {
+            DELETE_TRASH => "Delete — moved to the trash".into(),
+            DELETE_PERMANENT => "Permanent delete".into(),
+            DELETE_NETWORK => "Delete on a network share (by Windows)".into(),
+            DELETE_REMOTE => "Delete on a remote".into(),
+            _ => "Delete".into(),
+        },
+        other => other.into(),
+    }
+}
+
+/// The "Undo:" line. When it can't be undone, say why — "no" alone reads
+/// as "it's gone", which for a trash delete from an earlier session is
+/// not true.
+fn undo_line(e: &HistoryEntry, status: UndoStatus) -> String {
+    match status {
+        UndoStatus::CanUndo => "available — press Undo (Ctrl+Z undoes the newest)".into(),
+        UndoStatus::Undone => "already undone".into(),
+        UndoStatus::No => match (e.kind.as_str(), e.method.as_str()) {
+            ("delete", DELETE_PERMANENT) => "not possible — deleted for good".into(),
+            ("delete", DELETE_REMOTE) => "not possible — remote deletes are permanent".into(),
+            ("delete", DELETE_NETWORK) => {
+                "not from here — Windows deleted it; check the share's recycle bin, if it has one"
+                    .into()
+            }
+            ("delete", DELETE_TRASH) => match trash_location(e) {
+                Some(t) => format!(
+                    "not from here (earlier session) — the items stay in {} until the trash is emptied",
+                    t
+                ),
+                None => "not from here (earlier session)".into(),
+            },
+            ("rename", _) => "not from here — rename it back".into(),
+            ("undo", _) => "—".into(),
+            _ => "not available (earlier session, or no longer on the undo list)".into(),
+        },
+    }
+}
+
+/// `<volume>\.trash` for a trash delete — pure path arithmetic on the
+/// first source, the same rule `trash_dir_on_volume_of` stages under.
+fn trash_location(e: &HistoryEntry) -> Option<String> {
+    let first = e.sources.first()?;
+    let root = crate::app::volume_root_of(std::path::Path::new(first))?;
+    Some(root.join(".trash").to_string_lossy().into_owned())
 }
 
 /// Distinct parent directories across `paths`, preserving first-seen
@@ -261,7 +402,7 @@ pub(crate) fn format_ts(ts: u64) -> String {
     if out.is_empty() { ts.to_string() } else { out }
 }
 
-/// Short human-readable label for an entry. Used to populate menu items.
+/// Short human-readable label for an entry.
 pub fn entry_label(e: &HistoryEntry) -> String {
     let n = e.sources.len();
     let first = e
@@ -275,28 +416,101 @@ pub fn entry_label(e: &HistoryEntry) -> String {
     } else {
         String::new()
     };
+    let dest_name = || {
+        e.dest
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("?")
+    };
     match e.kind.as_str() {
         "paste" => {
-            let dest = e
-                .dest
-                .as_deref()
-                .and_then(|p| std::path::Path::new(p).file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or("?");
-            format!("Paste {}{} → {}", first, suffix, dest)
+            let verb = if e.cut { "Paste (move)" } else { "Paste" };
+            format!("{} {}{} → {}", verb, first, suffix, dest_name())
         }
+        "rename" => format!("Rename {} → {}", first, dest_name()),
+        "undo" if !e.undid.is_empty() => format!("Undo: {}", e.undid),
         other => {
-            let verb = match other {
-                "copy" => "Copy",
-                "cut" => "Cut",
-                "append-copy" => "Append copy",
-                "append-cut" => "Append cut",
-                "delete" => "Delete",
+            let verb = match (other, e.method.as_str()) {
+                ("copy", _) => "Copy",
+                ("cut", _) => "Cut",
+                ("append-copy", _) => "Append copy",
+                ("append-cut", _) => "Append cut",
+                ("delete", DELETE_PERMANENT) => "Permanently delete",
+                ("delete", DELETE_TRASH) => "Delete to trash",
+                ("delete", _) => "Delete",
+                ("undo", _) => "Undo",
                 _ => other,
             };
             format!("{} {}{}", verb, first, suffix)
         }
     }
+}
+
+/// Whether "Put on clipboard" means anything for this entry: only
+/// operations whose sources are still meant to exist where they were. A
+/// delete's sources are gone by definition, an undo's are whatever it
+/// moved, and a rename's old name no longer exists.
+pub fn can_put_on_clipboard(e: &HistoryEntry) -> bool {
+    matches!(
+        e.kind.as_str(),
+        "copy" | "cut" | "append-copy" | "append-cut" | "paste"
+    ) && !e.sources.is_empty()
+}
+
+/// Where "Go to" takes the user, as a path to land the caret on: the
+/// pasted copy of the first item inside the paste's destination, a
+/// rename's new name, otherwise the first source — for a delete that
+/// opens the folder it was deleted from (and lands on the item again if
+/// it has been restored).
+pub fn goto_target(e: &HistoryEntry) -> Option<String> {
+    let first = e.sources.first();
+    match e.kind.as_str() {
+        "paste" => {
+            let dest = e.dest.as_deref()?;
+            let name = first
+                .and_then(|p| std::path::Path::new(p).file_name())
+                .map(|n| n.to_string_lossy().into_owned());
+            Some(match name {
+                Some(n) => std::path::Path::new(dest)
+                    .join(n)
+                    .to_string_lossy()
+                    .into_owned(),
+                None => dest.to_string(),
+            })
+        }
+        "rename" => e.dest.clone().or_else(|| first.cloned()),
+        _ => first.cloned(),
+    }
+}
+
+/// One row of the ops window's list: the label, the folder it happened
+/// in, when, and whether it can still be undone — enough to tell "the
+/// delete I regret" apart from the others without opening each one.
+pub fn row_label(e: &HistoryEntry, status: UndoStatus) -> String {
+    let mut s = entry_label(e);
+    if !matches!(e.kind.as_str(), "paste" | "rename" | "undo")
+        && let Some(dir) = e
+            .sources
+            .first()
+            .and_then(|p| std::path::Path::new(p).parent())
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    // A drive root has no file name; show it whole.
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
+            })
+            .filter(|d| !d.is_empty())
+    {
+        s.push_str(&format!(" in {}", dir));
+    }
+    s.push_str(&format!(", {}", format_ts(e.ts)));
+    match status {
+        UndoStatus::CanUndo => s.push_str(", can undo"),
+        UndoStatus::Undone => s.push_str(", undone"),
+        UndoStatus::No => {}
+    }
+    s
 }
 
 #[cfg(test)]
@@ -307,6 +521,118 @@ mod tests {
         (0..n).map(|i| format!(r"C:\proj\file{i}.txt")).collect()
     }
 
+    fn entry(kind: &str, sources: Vec<String>) -> HistoryEntry {
+        HistoryEntry {
+            kind: kind.into(),
+            sources,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn delete_says_where_the_items_went_and_how_to_get_them_back() {
+        let mut e = entry("delete", vec![r"C:\proj\a.txt".into()]);
+        e.method = DELETE_TRASH.into();
+        let s = entry_details(&e, UndoStatus::CanUndo);
+        assert!(s.contains("Operation: Delete — moved to the trash"), "{s}");
+        assert!(s.contains(r"Now in:    C:\.trash"), "{s}");
+        assert!(s.contains("Undo:      available"), "{s}");
+        assert!(s.contains(r"  C:\proj\a.txt"), "{s}");
+        // From an earlier session the undo is gone but the files are not.
+        let s = entry_details(&e, UndoStatus::No);
+        assert!(
+            s.contains(r"stay in C:\.trash until the trash is emptied"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn a_permanent_delete_never_reads_as_recoverable() {
+        let mut e = entry("delete", vec![r"C:\proj\a.txt".into()]);
+        e.method = DELETE_PERMANENT.into();
+        assert_eq!(entry_label(&e), "Permanently delete a.txt");
+        let s = entry_details(&e, UndoStatus::No);
+        assert!(s.contains("Operation: Permanent delete"), "{s}");
+        assert!(s.contains("deleted for good"), "{s}");
+        assert!(!s.contains("Now in:"), "{s}");
+    }
+
+    #[test]
+    fn row_label_names_folder_time_and_undo_state() {
+        let mut e = entry("delete", vec![r"C:\proj\a.txt".into(), r"C:\proj\b".into()]);
+        e.method = DELETE_TRASH.into();
+        assert_eq!(
+            row_label(&e, UndoStatus::CanUndo),
+            "Delete to trash a.txt (+1 more) in proj, —, can undo"
+        );
+        assert_eq!(
+            row_label(&e, UndoStatus::Undone),
+            "Delete to trash a.txt (+1 more) in proj, —, undone"
+        );
+        assert_eq!(
+            row_label(&e, UndoStatus::No),
+            "Delete to trash a.txt (+1 more) in proj, —"
+        );
+        // A drive root has no folder name of its own.
+        let e = entry("copy", vec![r"D:\x.bin".into()]);
+        assert_eq!(row_label(&e, UndoStatus::No), r"Copy x.bin in D:\, —");
+    }
+
+    #[test]
+    fn a_moving_paste_says_so() {
+        let mut e = entry("paste", vec![r"C:\a\f.txt".into()]);
+        e.dest = Some(r"D:\to".into());
+        e.cut = true;
+        assert_eq!(entry_label(&e), "Paste (move) f.txt → to");
+        let s = entry_details(&e, UndoStatus::No);
+        assert!(
+            s.contains("Operation: Paste (move)") && s.contains("Moved:"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn undo_and_rename_entries_read_back() {
+        let mut u = entry("undo", vec![r"C:\a\f.txt".into()]);
+        u.undid = "Delete to trash f.txt".into();
+        assert_eq!(entry_label(&u), "Undo: Delete to trash f.txt");
+        let mut r = entry("rename", vec![r"C:\a\old.txt".into()]);
+        r.dest = Some(r"C:\a\new.txt".into());
+        assert_eq!(entry_label(&r), "Rename old.txt → new.txt");
+        assert_eq!(goto_target(&r).as_deref(), Some(r"C:\a\new.txt"));
+        assert!(!can_put_on_clipboard(&r));
+    }
+
+    #[test]
+    fn goto_lands_on_the_pasted_copy() {
+        let mut e = entry("paste", vec![r"C:\a\f.txt".into(), r"C:\a\g".into()]);
+        e.dest = Some(r"D:\to".into());
+        assert_eq!(goto_target(&e).as_deref(), Some(r"D:\to\f.txt"));
+        assert!(can_put_on_clipboard(&e));
+        let mut d = entry("delete", vec![r"C:\a\f.txt".into()]);
+        d.method = DELETE_TRASH.into();
+        assert_eq!(goto_target(&d).as_deref(), Some(r"C:\a\f.txt"));
+        assert!(!can_put_on_clipboard(&d));
+    }
+
+    #[test]
+    fn old_history_files_still_load() {
+        // Written before ids/method/cut existed.
+        let v: Vec<HistoryEntry> =
+            serde_json::from_str(r#"[{"kind":"delete","sources":["C:\\a"],"dest":null,"ts":5}]"#)
+                .unwrap();
+        assert_eq!(v[0].id, 0);
+        assert!(v[0].method.is_empty() && !v[0].cut);
+    }
+
+    #[test]
+    fn ids_are_unique() {
+        let a = HistoryEntry::new("copy", vec![]);
+        let b = HistoryEntry::new("copy", vec![]);
+        assert_ne!(a.id, 0);
+        assert_ne!(a.id, b.id);
+    }
+
     #[test]
     fn copy_details_show_paths_and_count() {
         let e = HistoryEntry {
@@ -314,9 +640,10 @@ mod tests {
             sources: sources(3),
             dest: None,
             ts: 0,
+            ..Default::default()
         };
-        let s = entry_details(&e);
-        assert!(s.contains("Operation: Copy"));
+        let s = entry_details(&e, UndoStatus::No);
+        assert!(s.contains("Operation: Copy to clipboard"));
         assert!(s.contains("Items:     3"));
         assert!(s.contains(r"C:\proj\file0.txt"));
         assert!(
@@ -333,11 +660,12 @@ mod tests {
             sources: sources(2),
             dest: Some(r"D:\backup".into()),
             ts: 0,
+            ..Default::default()
         };
-        let s = entry_details(&e);
-        assert!(s.contains("Operation: Paste"));
+        let s = entry_details(&e, UndoStatus::No);
+        assert!(s.contains("Operation: Paste (copy)"));
         assert!(s.contains(r"Dest:      D:\backup"));
-        assert!(s.contains("Sources:"));
+        assert!(s.contains("Copied:"));
     }
 
     #[test]
@@ -347,8 +675,9 @@ mod tests {
             sources: sources(1),
             dest: None,
             ts: 0,
+            ..Default::default()
         };
-        let s = entry_details(&e);
+        let s = entry_details(&e, UndoStatus::No);
         assert!(s.contains("Operation: Delete"));
         assert!(s.contains("Deleted:"));
     }
@@ -357,19 +686,20 @@ mod tests {
     fn large_batch_truncates_after_head() {
         let e = HistoryEntry {
             kind: "copy".into(),
-            sources: sources(120),
+            sources: sources(DETAIL_HEAD + 70),
             dest: None,
             ts: 0,
+            ..Default::default()
         };
-        let s = entry_details(&e);
-        assert!(s.contains("Items:     120"));
+        let s = entry_details(&e, UndoStatus::No);
+        assert!(s.contains(&format!("Items:     {}", DETAIL_HEAD + 70)));
         assert!(
             s.contains("… 70 more not shown"),
             "truncation tail missing:\n{s}"
         );
         // First few listed, last few elided.
         assert!(s.contains(r"C:\proj\file0.txt"));
-        assert!(!s.contains(r"C:\proj\file119.txt"));
+        assert!(!s.contains(&format!(r"C:\proj\file{}.txt", DETAIL_HEAD + 69)));
     }
 
     #[test]
@@ -379,8 +709,9 @@ mod tests {
             sources: vec![r"C:\a\1.txt".into(), r"D:\b\2.txt".into()],
             dest: None,
             ts: 0,
+            ..Default::default()
         };
-        let s = entry_details(&e);
+        let s = entry_details(&e, UndoStatus::No);
         assert!(
             s.contains(r"From:      C:\a, D:\b"),
             "expected both roots comma-separated, got:\n{s}"
@@ -399,8 +730,9 @@ mod tests {
             ],
             dest: None,
             ts: 0,
+            ..Default::default()
         };
-        let s = entry_details(&e);
+        let s = entry_details(&e, UndoStatus::No);
         // Count occurrences of the path — should be 1 on the From line.
         let from_lines: Vec<&str> = s.lines().filter(|l| l.starts_with("From:")).collect();
         assert_eq!(from_lines.len(), 1);

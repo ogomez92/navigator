@@ -56,6 +56,7 @@ fn history_entry_serde_roundtrip() {
         sources: vec![r"D:\x\a.bin".into(), r"D:\x\b.bin".into()],
         dest: Some(r"E:\archive".into()),
         ts: 42,
+        ..Default::default()
     };
     let s = serde_json::to_string(&e).unwrap();
     let back: HistoryEntry = serde_json::from_str(&s).unwrap();
@@ -72,6 +73,7 @@ fn entry_label_copy_single_item() {
         sources: vec![r"C:\a\report.txt".into()],
         dest: None,
         ts: 0,
+        ..Default::default()
     };
     assert_eq!(entry_label(&e), "Copy report.txt");
 }
@@ -83,6 +85,7 @@ fn entry_label_suffix_shows_extra_count() {
         sources: vec!["one".into(), "two".into(), "three".into()],
         dest: None,
         ts: 0,
+        ..Default::default()
     };
     // basename of "one" is itself; +2 more.
     assert_eq!(entry_label(&e), "Cut one (+2 more)");
@@ -95,6 +98,7 @@ fn entry_label_paste_includes_dest_basename() {
         sources: vec![r"C:\src\file.dat".into()],
         dest: Some(r"D:\target".into()),
         ts: 0,
+        ..Default::default()
     };
     assert_eq!(entry_label(&e), "Paste file.dat → target");
 }
@@ -111,6 +115,7 @@ fn entry_label_append_variants_have_friendly_verb() {
             sources: vec!["x".into()],
             dest: None,
             ts: 0,
+            ..Default::default()
         };
         assert_eq!(entry_label(&e).as_str(), *expected);
     }
@@ -123,6 +128,7 @@ fn entry_label_unknown_kind_passes_through() {
         sources: vec!["q".into()],
         dest: None,
         ts: 0,
+        ..Default::default()
     };
     // Unknown kinds are rendered verbatim rather than "Unknown".
     assert_eq!(entry_label(&e), "future-op q");

@@ -97,20 +97,27 @@ pub const WMAPP_REMOTE_UPLOAD_FAILED: u32 = WM_APP + 12;
 pub const WMAPP_SPACE_SCANNED: u32 = WM_APP + 13;
 
 /// Permanent-delete survey finished. Payload is
-/// `Box<(Vec<(NavPath, bool)>, String, Option<NavPath>)>` — the targets,
-/// the confirmation body naming each with its size, and the row to focus
-/// afterwards. The folder walk behind the sizes is unbounded IO, so it
-/// runs on `navigator-delete-survey`; the dialog runs here.
+/// `Box<(Vec<(NavPath, bool)>, Option<String>, Option<NavPath>)>` — the targets,
+/// the confirmation body naming them (`None`: only empty folders, no
+/// dialog), and the row to focus afterwards. The emptiness check is IO,
+/// so it runs on `navigator-delete-survey`; the dialog runs here.
 pub const WMAPP_PERMANENT_DELETE_SURVEYED: u32 = WM_APP + 14;
-/// A rustic repository needs its password. **Sent**, not posted: the
-/// asking worker blocks in `SendMessageW` until the dialog closes, and
-/// `lParam` points at a [`crate::password_dialog::Request`] on its stack,
-/// which the handler fills in with the answer.
-pub const WMAPP_RUSTIC_PASSWORD: u32 = WM_APP + 15;
-/// Payload of [`WMAPP_PERMANENT_DELETE_SURVEYED`]: targets, body, next focus.
+/// A rustic repository or an encrypted archive needs its password.
+/// **Sent**, not posted: the asking worker blocks in `SendMessageW` until
+/// the dialog closes, and `lParam` points at a
+/// [`crate::password_dialog::Request`] on its stack, which the handler
+/// fills in with the answer.
+pub const WMAPP_PASSWORD: u32 = WM_APP + 15;
+/// `Box<crate::viewer::ViewerTail>` — a late part of a viewer body (drive health) that
+/// replaces the placeholder the body was posted with. Always posted after
+/// the `WMAPP_VIEWER_SHOW` it belongs to, by the same worker, so it can
+/// never arrive first; the token keeps it off a body shown since.
+pub const WMAPP_VIEWER_APPEND: u32 = WM_APP + 16;
+/// Payload of [`WMAPP_PERMANENT_DELETE_SURVEYED`]: targets, body (`None`
+/// when only empty folders were selected — no dialog), next focus.
 pub type PermanentDeleteSurvey = (
     Vec<(navigator_core::NavPath, bool)>,
-    String,
+    Option<String>,
     Option<navigator_core::NavPath>,
 );
 
@@ -1098,15 +1105,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         },
 
-        WMAPP_RUSTIC_PASSWORD => unsafe {
+        WMAPP_PASSWORD => unsafe {
             let req = &mut *(lp.0 as *mut crate::password_dialog::Request);
             if let Some(data) = window_data(hwnd) {
-                data.state.say(
-                    if req.retry { "password not accepted" } else { "backup password needed" },
-                    true,
-                );
+                // The sound says a worker is now *waiting on the user*: a
+                // password box that opens while they are busy elsewhere is
+                // otherwise an operation that just looks hung.
+                data.state.play(navigator_config::SoundEvent::PasswordPrompt);
+                data.state.say(req.kind.announcement(req.retry), true);
             }
-            req.answer = crate::password_dialog::ask(hwnd, &req.repo, req.retry);
+            req.answer = crate::password_dialog::ask(hwnd, req.kind, &req.subject, req.retry);
             LRESULT(0)
         },
 
@@ -1154,9 +1162,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         },
 
         WMAPP_VIEWER_SHOW => unsafe {
-            let payload: Box<(String, String)> = Box::from_raw(lp.0 as *mut _);
-            let (title, body) = *payload;
-            crate::viewer::show(hwnd, &title, &body);
+            let payload: Box<(String, String, u64)> = Box::from_raw(lp.0 as *mut _);
+            let (title, body, token) = *payload;
+            crate::viewer::show_tagged(hwnd, &title, &body, token);
+            LRESULT(0)
+        },
+
+        WMAPP_VIEWER_APPEND => unsafe {
+            let tail: Box<crate::viewer::ViewerTail> = Box::from_raw(lp.0 as *mut _);
+            let spoken = tail.spoken.clone();
+            // Spoken only when it landed: the user is reading the top of
+            // the field and would never notice its end change, but a
+            // sentence about a window they already closed is noise.
+            if crate::viewer::replace_tail(*tail)
+                && let Some(data) = window_data(hwnd)
+            {
+                data.state.say(&spoken, false);
+            }
             LRESULT(0)
         },
 

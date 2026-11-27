@@ -70,6 +70,7 @@ windows-sys   = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Usb",
+    "Win32_Storage_IscsiDisc",
 ] }
 
 libloading    = "0.8"

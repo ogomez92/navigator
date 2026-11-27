@@ -35,21 +35,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HCURSOR, HMENU, IDC_ARROW,
-    LoadCursorW, MoveWindow, RegisterClassExW, SW_SHOW, SendMessageW, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT,
-    WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SIZEBOX, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    LoadCursorW, MoveWindow, RegisterClassExW, SW_HIDE, SW_SHOW, SendMessageW, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFOCUS,
+    WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SIZEBOX,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 const IDC_EDIT: u16 = 401;
 const IDC_BTN_CLOSE: u16 = 402;
 const IDC_BTN_COPY: u16 = 403;
+const IDC_BTN_ACTION: u16 = 404;
 
 const CLASS: PCWSTR = w!("NavigatorTextViewer");
 
 struct Data {
     edit: HWND,
+    /// Hidden until a [`ViewerTail`] brings a [`ViewerAction`]; sits
+    /// between the field and Copy in the tab order.
+    btn_action: HWND,
     btn_copy: HWND,
     btn_close: HWND,
     /// The **main** window — our owner, not this window. Kept so the Copy
@@ -66,6 +70,49 @@ struct Data {
     /// independent of the selection and skips a second allocation of a
     /// body that can run to megabytes.
     body: String,
+    /// Which [`show_tagged`] call put `body` here (0: an untagged show).
+    /// A late [`replace_tail`] for an earlier show must not edit a body
+    /// that has since been replaced — same title or not.
+    token: u64,
+    /// The text the last [`replace_tail`] put at the end of `body` (CR-LF
+    /// form) — what a pressed action replaces with its pending line.
+    tail: String,
+    /// What the action button does, while it is shown.
+    action: Option<ViewerAction>,
+}
+
+/// A late part of a tagged body: replaces `placeholder` at its end.
+pub struct ViewerTail {
+    pub token: u64,
+    pub placeholder: String,
+    pub text: String,
+    /// Spoken once it lands; the reader is usually elsewhere in the field.
+    pub spoken: String,
+    /// Shows the action button for this text (hidden otherwise).
+    pub action: Option<ViewerAction>,
+    /// The user asked for this text (pressed the action button): focus the
+    /// field and put the caret at the start of it, rather than leaving the
+    /// caret where it was.
+    pub focus: bool,
+}
+
+/// A one-shot button offered with a [`ViewerTail`]. Pressing it hides the
+/// button, focuses the field, swaps the tail for `pending`, and calls
+/// `run(token, pending)` on the UI thread — which must not block: it
+/// spawns the work and answers later with a [`ViewerTail`] whose
+/// placeholder is `pending`.
+pub struct ViewerAction {
+    pub label: String,
+    pub pending: String,
+    pub run: Box<dyn FnOnce(u64, String) + Send>,
+}
+
+static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A fresh token for [`show_tagged`] / [`replace_tail`]. Callable from any
+/// thread: the worker takes one before posting the show.
+pub fn new_token() -> u64 {
+    NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Show `text` in the viewer, replacing whatever was there. `parent` is
@@ -73,6 +120,12 @@ struct Data {
 /// closes with the app. Focuses the edit control so the user can
 /// immediately Ctrl+A / Ctrl+C to copy.
 pub fn show(parent: HWND, title: &str, text: &str) {
+    show_tagged(parent, title, text, 0);
+}
+
+/// [`show`], remembering `token` so a later [`replace_tail`] carrying the
+/// same token can finish the body in place.
+pub fn show_tagged(parent: HWND, title: &str, text: &str, token: u64) {
     let hwnd = match ensure_window(parent) {
         Ok(h) => h,
         Err(e) => {
@@ -83,6 +136,15 @@ pub fn show(parent: HWND, title: &str, text: &str) {
     set_title(hwnd, title);
     if let Some(d) = unsafe { data(hwnd) } {
         d.body = set_edit_text(d.edit, text);
+        d.token = token;
+        d.tail.clear();
+        // An action belonged to the body it came with.
+        if d.action.take().is_some() {
+            unsafe {
+                let _ = ShowWindow(d.btn_action, SW_HIDE);
+            }
+            layout_with(hwnd, d);
+        }
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
@@ -192,6 +254,14 @@ fn build_children(hwnd: HWND, owner: HWND) -> Data {
     // Multi-line EDIT swallows VK_ESCAPE — subclass turns it into
     // WM_CLOSE on the parent so Esc actually closes the window.
     crate::window::install_esc_close(edit);
+    // Created first among the buttons so Tab runs edit → action → Copy →
+    // Close; hidden (and so out of the tab order) until offered.
+    let btn_action = mkbutton(hwnd, "", 300, 460, 210, 28, IDC_BTN_ACTION);
+    apply_font(btn_action);
+    crate::window::install_esc_close(btn_action);
+    unsafe {
+        let _ = ShowWindow(btn_action, SW_HIDE);
+    }
     // Created before Close so Tab runs edit → Copy → Close.
     let btn_copy = mkbutton(hwnd, "Cop&y all", 520, 460, 90, 28, IDC_BTN_COPY);
     apply_font(btn_copy);
@@ -201,17 +271,25 @@ fn build_children(hwnd: HWND, owner: HWND) -> Data {
     crate::window::install_esc_close(btn_close);
     Data {
         edit,
+        btn_action,
         btn_copy,
         btn_close,
         owner,
         body: String::new(),
+        token: 0,
+        tail: String::new(),
+        action: None,
     }
 }
 
 fn layout(hwnd: HWND) {
-    let Some(d) = (unsafe { data(hwnd) }) else {
-        return;
-    };
+    if let Some(d) = unsafe { data(hwnd) } {
+        layout_with(hwnd, d);
+    }
+}
+
+/// [`layout`] for callers already holding the window's `Data`.
+fn layout_with(hwnd: HWND, d: &Data) {
     let mut rc = windows::Win32::Foundation::RECT::default();
     if unsafe { GetClientRect(hwnd, &raw mut rc) }.is_err() {
         return;
@@ -236,7 +314,40 @@ fn layout(hwnd: HWND) {
             true,
         );
         let _ = MoveWindow(d.btn_close, close_x, btn_y, btn_w, btn_h, true);
+        let action_w = 210;
+        let copy_x = (close_x - copy_w - pad).max(pad);
+        let _ = MoveWindow(
+            d.btn_action,
+            (copy_x - action_w - pad).max(pad),
+            btn_y,
+            action_w,
+            btn_h,
+            true,
+        );
     }
+}
+
+/// The action button was pressed: hide it, keep the user in the field,
+/// show the pending line in place of the offer, and start the work.
+fn press_action(hwnd: HWND) {
+    let Some(d) = (unsafe { data(hwnd) }) else {
+        return;
+    };
+    let Some(action) = d.action.take() else {
+        return;
+    };
+    unsafe {
+        // Focus first: hiding the focused button would leave focus nowhere.
+        let _ = SetFocus(Some(d.edit));
+        let _ = ShowWindow(d.btn_action, SW_HIDE);
+    }
+    layout_with(hwnd, d);
+    let tail = std::mem::take(&mut d.tail);
+    let pending = crlf(&action.pending);
+    if splice(d, &tail, &pending).is_some() {
+        d.tail = pending;
+    }
+    (action.run)(d.token, action.pending);
 }
 
 /// Put the whole body on the clipboard and say whether it landed. Routed
@@ -279,6 +390,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let cmd = (wp.0 & 0xFFFF) as u16;
             match cmd {
                 IDC_BTN_COPY => copy_all(hwnd),
+                IDC_BTN_ACTION => press_action(hwnd),
                 IDC_BTN_CLOSE => {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -291,6 +403,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let _ = DestroyWindow(hwnd);
                 }
                 _ => {}
+            }
+            LRESULT(0)
+        },
+        // Activation (alt-tab back, a UAC prompt closing) focuses the
+        // frame itself; the field is where the reader belongs. Found by id
+        // rather than through `Data`, which a caller up the stack may hold.
+        WM_SETFOCUS => unsafe {
+            if let Ok(edit) =
+                windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), i32::from(IDC_EDIT))
+            {
+                let _ = SetFocus(Some(edit));
             }
             LRESULT(0)
         },
@@ -322,6 +445,127 @@ unsafe fn data<'a>(hwnd: HWND) -> Option<&'a mut Data> {
     }
 }
 
+/// Finish the body shown by `tail.token`: replace its `placeholder`
+/// suffix with `tail.text`, offer `tail.action` if any, and — only when
+/// `tail.focus` — move focus and caret to the new text. Otherwise the
+/// reader is not disturbed (see [`splice`]). Returns false, changing
+/// nothing, when the window is gone, shows a different body, or no longer
+/// ends with the placeholder.
+pub fn replace_tail(tail: ViewerTail) -> bool {
+    if tail.token == 0 {
+        return false;
+    }
+    let Some(raw) = SINGLETON.get().and_then(|c| *c.lock().unwrap()) else {
+        return false;
+    };
+    let hwnd = HWND(raw as *mut c_void);
+    if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+    let Some(d) = (unsafe { data(hwnd) }) else {
+        return false;
+    };
+    if d.token != tail.token {
+        return false;
+    }
+    let text = crlf(&tail.text);
+    let Some(start) = splice(d, &crlf(&tail.placeholder), &text) else {
+        return false;
+    };
+    d.tail = text.clone();
+
+    if let Some(action) = tail.action {
+        let label: Vec<u16> = action.label.encode_utf16().chain([0]).collect();
+        unsafe {
+            let _ = SetWindowTextW(d.btn_action, PCWSTR(label.as_ptr()));
+            let _ = ShowWindow(d.btn_action, SW_SHOW);
+        }
+        d.action = Some(action);
+        layout_with(hwnd, d);
+    }
+
+    if tail.focus {
+        // Land on the section's first line (past the blank line it opens
+        // with), scrolled into view, with the field focused.
+        let lead = text.len() - text.trim_start_matches(['\r', '\n']).len();
+        let caret = start + lead;
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(d.edit));
+            SendMessageW(
+                d.edit,
+                EM_SETSEL,
+                Some(WPARAM(caret)),
+                Some(LPARAM(caret as isize)),
+            );
+            SendMessageW(d.edit, EM_SCROLLCARET, None, None);
+        }
+    }
+    true
+}
+
+/// Replace the `placeholder` suffix of the body (both CR-LF form) with
+/// `text` through `EM_REPLACESEL`, keeping the caret, the selection and
+/// the scroll position where they were (`SetWindowTextW` would put the
+/// caret back at the top). A body that was entirely selected — the state
+/// it opens in — stays entirely selected, so Ctrl+C still copies
+/// everything. Returns the UTF-16 offset the new text starts at, or
+/// `None` when the body doesn't end with `placeholder`.
+fn splice(d: &mut Data, placeholder: &str, text: &str) -> Option<usize> {
+    if placeholder.is_empty() || !d.body.ends_with(placeholder) {
+        return None;
+    }
+    let old_len = d.body.encode_utf16().count();
+    let start = old_len - placeholder.encode_utf16().count();
+    let new_body = format!("{}{}", &d.body[..d.body.len() - placeholder.len()], text);
+    let new_len = new_body.encode_utf16().count();
+
+    let edit = d.edit;
+    let (mut sel_a, mut sel_b) = (0u32, 0u32);
+    unsafe {
+        SendMessageW(
+            edit,
+            EM_GETSEL,
+            Some(WPARAM(&raw mut sel_a as usize)),
+            Some(LPARAM(&raw mut sel_b as isize)),
+        );
+        let first = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, None, None).0;
+        SendMessageW(
+            edit,
+            EM_SETSEL,
+            Some(WPARAM(start)),
+            Some(LPARAM(old_len as isize)),
+        );
+        let w: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        SendMessageW(
+            edit,
+            EM_REPLACESEL,
+            Some(WPARAM(0)),
+            Some(LPARAM(w.as_ptr() as isize)),
+        );
+        // Entirely selected stays entirely selected; anything else is
+        // restored as it was — clamped, in case it reached into the
+        // placeholder that is now gone.
+        let (a, b) = if sel_a == 0 && sel_b as usize >= old_len {
+            (0, new_len)
+        } else {
+            ((sel_a as usize).min(start), (sel_b as usize).min(start))
+        };
+        SendMessageW(edit, EM_SETSEL, Some(WPARAM(a)), Some(LPARAM(b as isize)));
+        let now = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, None, None).0;
+        if now != first {
+            SendMessageW(
+                edit,
+                EM_LINESCROLL,
+                Some(WPARAM(0)),
+                Some(LPARAM(first - now)),
+            );
+        }
+    }
+    d.body = new_body;
+    Some(start)
+}
+
 fn set_title(hwnd: HWND, s: &str) {
     let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
     unsafe {
@@ -332,8 +576,17 @@ fn set_title(hwnd: HWND, s: &str) {
 /// Push `s` into the edit and hand the CR-LF normalised form back, which
 /// is what the Copy button puts on the clipboard.
 fn set_edit_text(edit: HWND, s: &str) -> String {
-    // EDIT expects CR-LF line breaks; LF-only leaves everything on one
-    // visible row. Normalise \n to \r\n without doubling up existing \r\n.
+    let buf = crlf(s);
+    let w: Vec<u16> = buf.encode_utf16().chain([0]).collect();
+    unsafe {
+        let _ = SetWindowTextW(edit, PCWSTR(w.as_ptr()));
+    }
+    buf
+}
+
+/// EDIT expects CR-LF line breaks; LF-only leaves everything on one
+/// visible row. Normalise \n to \r\n without doubling up existing \r\n.
+fn crlf(s: &str) -> String {
     let mut buf = String::with_capacity(s.len());
     let mut prev = '\0';
     for c in s.chars() {
@@ -342,10 +595,6 @@ fn set_edit_text(edit: HWND, s: &str) -> String {
         }
         buf.push(c);
         prev = c;
-    }
-    let w: Vec<u16> = buf.encode_utf16().chain([0]).collect();
-    unsafe {
-        let _ = SetWindowTextW(edit, PCWSTR(w.as_ptr()));
     }
     buf
 }
@@ -402,6 +651,13 @@ fn mkbutton(parent: HWND, text: &str, x: i32, y: i32, w: i32, h: i32, id: u16) -
         .unwrap()
     }
 }
+
+const EM_GETSEL: u32 = 0x00B0;
+const EM_SETSEL: u32 = 0x00B1;
+const EM_LINESCROLL: u32 = 0x00B6;
+const EM_SCROLLCARET: u32 = 0x00B7;
+const EM_REPLACESEL: u32 = 0x00C2;
+const EM_GETFIRSTVISIBLELINE: u32 = 0x00CE;
 
 const WS_VSCROLL: u32 = 0x00200000;
 const WS_HSCROLL: u32 = 0x00100000;

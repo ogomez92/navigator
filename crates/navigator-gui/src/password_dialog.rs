@@ -1,15 +1,17 @@
-//! Password prompt for a rustic repository.
+//! Password prompt for a rustic repository or an encrypted archive.
 //!
-//! Raised by [`crate::window::WMAPP_RUSTIC_PASSWORD`], which the rustic
-//! driver's prompter *sends* (not posts) from whichever worker hit the
-//! locked repository, so that worker blocks until the user answers. Built
-//! via [`crate::dialog::run_modal`]: a real `#32770` dialog, announced as
-//! one, with Enter on OK and Esc on Cancel from `DefDlgProc`.
+//! Raised by [`crate::window::WMAPP_PASSWORD`], which the asking worker
+//! *sends* (not posts) — the rustic driver's prompter, or the extract
+//! worker on an encrypted archive — so that worker blocks until the user
+//! answers. Built via [`crate::dialog::run_modal`]: a real `#32770`
+//! dialog, announced as one, with Enter on OK and Esc on Cancel from
+//! `DefDlgProc`.
 //!
-//! The password stays in memory for the rest of the session (see
-//! `navigator_rclone::rustic`), so the prompt appears once per repository
-//! per run — and says so, because "will it ask me again?" is the first
-//! thing anyone wonders about a password box.
+//! Each [`Kind`] says how long its password is kept, because "will it ask
+//! me again?" is the first thing anyone wonders about a password box: a
+//! rustic password stays in memory for the session (see
+//! `navigator_rclone::rustic`); an archive password only for the rest of
+//! that one extract run.
 
 use std::ffi::c_void;
 use std::iter::once;
@@ -37,10 +39,53 @@ const ID_EDIT: u16 = 730;
 const ID_BTN_OK: u16 = 1;
 const ID_BTN_CANCEL: u16 = 2;
 
-/// What `WMAPP_RUSTIC_PASSWORD` carries: the question in, the answer out.
+/// What is locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A rustic repository; the subject is its `-r` spec.
+    Rustic,
+    /// An encrypted archive being extracted; the subject is its file name.
+    Archive,
+}
+
+impl Kind {
+    fn caption(self) -> &'static str {
+        match self {
+            Kind::Rustic => "Backup password — navigator",
+            Kind::Archive => "Archive password — navigator",
+        }
+    }
+
+    fn subject_line(self, subject: &str) -> String {
+        match self {
+            Kind::Rustic => format!("rustic repository {}", subject),
+            Kind::Archive => format!("{} is password protected.", subject),
+        }
+    }
+
+    fn retention(self) -> &'static str {
+        match self {
+            Kind::Rustic => "Kept in memory until navigator closes; never saved.",
+            Kind::Archive => "Also tried on the rest of this extraction; never saved.",
+        }
+    }
+
+    /// What the main window speaks as the dialog opens.
+    pub fn announcement(self, retry: bool) -> &'static str {
+        match (self, retry) {
+            (_, true) => "password not accepted",
+            (Kind::Rustic, false) => "backup password needed",
+            (Kind::Archive, false) => "archive password needed",
+        }
+    }
+}
+
+/// What `WMAPP_PASSWORD` carries: the question in, the answer out.
 /// Lives on the asking worker's stack for the duration of the `SendMessage`.
 pub struct Request {
-    pub repo: String,
+    pub kind: Kind,
+    /// The repository spec or archive name the password is for.
+    pub subject: String,
     /// The previous attempt was refused.
     pub retry: bool,
     pub answer: Option<String>,
@@ -52,28 +97,23 @@ struct Data {
 }
 
 struct Init {
-    repo: String,
+    kind: Kind,
+    subject: String,
     retry: bool,
     result: Arc<Mutex<Option<String>>>,
 }
 
-/// Ask for `repo`'s password. `None` if the user cancelled. An empty
+/// Ask for `subject`'s password. `None` if the user cancelled. An empty
 /// password is a legitimate answer for a repository created with one.
-pub fn ask(parent: HWND, repo: &str, retry: bool) -> Option<String> {
+pub fn ask(parent: HWND, kind: Kind, subject: &str, retry: bool) -> Option<String> {
     let result = Arc::new(Mutex::new(None::<String>));
     let init = Box::into_raw(Box::new(Init {
-        repo: repo.to_string(),
+        kind,
+        subject: subject.to_string(),
         retry,
         result: result.clone(),
     })) as isize;
-    crate::dialog::run_modal(
-        parent,
-        "Backup password — navigator",
-        260,
-        100,
-        Some(dialog_proc),
-        init,
-    );
+    crate::dialog::run_modal(parent, kind.caption(), 260, 100, Some(dialog_proc), init);
     result.lock().take()
 }
 
@@ -106,19 +146,13 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             apply_font(mkstatic(
                 hwnd,
-                &format!("rustic repository {}", init.repo),
+                &init.kind.subject_line(&init.subject),
                 10,
                 y,
                 370,
             ));
             y += 22;
-            apply_font(mkstatic(
-                hwnd,
-                "Kept in memory until navigator closes; never saved.",
-                10,
-                y,
-                370,
-            ));
+            apply_font(mkstatic(hwnd, init.kind.retention(), 10, y, 370));
             y += 26;
             // The label directly before the edit is what MSAA names it by.
             apply_font(mkstatic(hwnd, "&Password:", 10, y + 3, 70));

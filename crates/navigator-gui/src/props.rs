@@ -91,6 +91,35 @@ pub fn compute_folder_stats(root: &NavPath) -> FolderStats {
     stats
 }
 
+/// Does anything that is not a folder live under `root`? Stops at the
+/// first such entry, so on a folder with content it costs one directory
+/// listing, usually the root's. Proving a folder empty necessarily reads
+/// every sub-folder — that is the whole answer, not a size walk.
+///
+/// Counts exactly what [`compute_folder_stats`] counts as a file
+/// (symlinks and junctions included, any size including zero) and walks
+/// the same way, without following reparse points. `None` means no file
+/// was found but some sub-folder could not be read, so "empty" can't be
+/// claimed.
+pub fn folder_has_files(root: &NavPath) -> Option<bool> {
+    let mut unreadable = false;
+    let mut stack: Vec<NavPath> = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = read_dir(&dir) else {
+            unreadable = true;
+            continue;
+        };
+        for e in entries {
+            if e.kind == EntryKind::Directory {
+                stack.push(dir.join(&e.name));
+            } else {
+                return Some(true);
+            }
+        }
+    }
+    if unreadable { None } else { Some(false) }
+}
+
 /// Lower-case extension (without the leading `.`) or empty string for
 /// files with no dot at all or a trailing-dot-only name.
 pub fn ext_of(name: &str) -> String {
@@ -388,6 +417,152 @@ pub fn format_connection(conn: &DriveConnection) -> Vec<String> {
 
     if let Some(note) = connection_note(usb) {
         out.push(format!("Note:      {note}"));
+    }
+    out
+}
+
+/// What the drive screen shows at its end while the health log is being
+/// read. The worker replaces exactly this text when the answer arrives, so
+/// it must be the body's suffix — `op_show_properties` appends it last.
+pub const HEALTH_PENDING: &str = "\n--- Health (SMART) ---\nReading…\n";
+
+/// What replaces the "needs administrator" offer while the elevated read
+/// (UAC prompt included) is running.
+pub const HEALTH_PENDING_ADMIN: &str =
+    "\n--- Health (SMART) ---\nReading as administrator — answer the Windows prompt…\n";
+
+/// Label of the viewer button that offers the elevated read.
+pub const HEALTH_ADMIN_BUTTON: &str = "Read health as &administrator";
+
+/// The health section when the elevated read itself produced nothing (the
+/// UAC prompt was declined, the helper failed) — `why` is its sentence.
+pub fn format_health_not_read(why: &str) -> (String, String) {
+    (
+        format!("\n--- Health (SMART) ---\nNot read: {why}.\n"),
+        format!("health not read: {why}"),
+    )
+}
+
+/// The health section that replaces [`HEALTH_PENDING`], plus the short
+/// sentence spoken when it lands (the user is usually reading the top of
+/// the field and would not otherwise notice the end of it changed).
+pub fn format_drive_health(
+    r: &Result<navigator_fs::NvmeHealth, navigator_fs::HealthError>,
+) -> (String, String) {
+    use navigator_fs::HealthError;
+    let mut s = String::from("\n--- Health (SMART) ---\n");
+    let h = match r {
+        Ok(h) => h,
+        Err(e) => {
+            let why = match e {
+                HealthError::UnsupportedBus { bus } => format!(
+                    "Not read: only NVMe drives can be asked without administrator rights (this disk is {bus})."
+                ),
+                HealthError::NeedsAdmin { .. } => {
+                    s.push_str(
+                        "This USB enclosure answers health requests from administrators only. \
+                         Use the Read health as administrator button below the text.\n",
+                    );
+                    return (
+                        s,
+                        "health needs administrator, use the read health as administrator button"
+                            .into(),
+                    );
+                }
+                HealthError::Refused { bus, code } if bus == "USB" => format!(
+                    "Not available: this USB enclosure didn't answer the health request \
+                     (error {code}). Only ASMedia bridges are asked."
+                ),
+                HealthError::Refused { code, .. } => {
+                    format!("Not available: the drive refused the health query (error {code}).")
+                }
+                HealthError::Open { code } => {
+                    format!("Not available: the disk could not be opened (error {code}).")
+                }
+            };
+            s.push_str(&why);
+            s.push('\n');
+            return (s, "health not available".into());
+        }
+    };
+
+    let warnings = h.warnings();
+    if warnings.is_empty() {
+        s.push_str("Status:    OK — the drive reports no critical warnings\n");
+    } else {
+        s.push_str(&format!("Status:    WARNING — {}\n", warnings.join("; ")));
+    }
+    s.push_str(&format!(
+        "Spare:     {}% left (the drive warns below {}%)\n",
+        h.available_spare, h.spare_threshold
+    ));
+    s.push_str(&format!(
+        "Wear:      {}% of rated endurance used\n",
+        h.percentage_used
+    ));
+    s.push_str(&format!(
+        "Integrity errors: {}  (stored data the drive could not recover)\n",
+        h.media_errors
+    ));
+    s.push_str(&format!("Error log entries: {}\n", h.error_log_entries));
+    if let Some(c) = h.temperature_celsius() {
+        s.push_str(&format!("Temperature: {c} °C\n"));
+    }
+    if h.warning_temp_minutes > 0 || h.critical_temp_minutes > 0 {
+        s.push_str(&format!(
+            "Time too hot: {} min above warning, {} min above critical\n",
+            h.warning_temp_minutes, h.critical_temp_minutes
+        ));
+    }
+    s.push_str(&format!(
+        "Powered on: {} hours ({} days)\n",
+        h.power_on_hours,
+        h.power_on_hours / 24
+    ));
+    s.push_str(&format!("Power cycles: {}\n", h.power_cycles));
+    s.push_str(&format!("Unsafe shutdowns: {}\n", h.unsafe_shutdowns));
+    s.push_str(&format!(
+        "Data read:    {}\n",
+        crate::listview::format_size(h.bytes_read())
+    ));
+    s.push_str(&format!(
+        "Data written: {}\n",
+        crate::listview::format_size(h.bytes_written())
+    ));
+    for note in health_notes(h) {
+        s.push_str(&format!("Note:      {note}\n"));
+    }
+
+    let spoken = if warnings.is_empty() {
+        format!(
+            "health: {} percent spare, {} percent worn, {} integrity errors",
+            h.available_spare, h.percentage_used, h.media_errors
+        )
+    } else {
+        format!("health warning: {}", warnings.join(", "))
+    };
+    (s, spoken)
+}
+
+/// Sentences for the readings a user can't be expected to interpret from
+/// the bare number. Both are reported by the drive itself; the judgement
+/// here is only "this one is not normal".
+fn health_notes(h: &navigator_fs::NvmeHealth) -> Vec<String> {
+    let mut out = Vec::new();
+    if h.media_errors > 0 {
+        out.push(format!(
+            "{} times this drive found stored data it could not recover. Keep a current backup and watch whether the count grows.",
+            h.media_errors
+        ));
+    }
+    // Spare is consumed by retiring bad blocks. A drive that has lost far
+    // more spare than its wear figure explains is failing early.
+    let spare_lost = 100u8.saturating_sub(h.available_spare);
+    if h.available_spare > h.spare_threshold && spare_lost > h.percentage_used.saturating_add(10) {
+        out.push(format!(
+            "{spare_lost}% of the spare is gone with only {}% wear: blocks are being retired faster than normal ageing explains.",
+            h.percentage_used
+        ));
     }
     out
 }
@@ -895,6 +1070,18 @@ mod tests {
     }
 
     #[test]
+    fn folder_has_files_sees_through_empty_subfolders_and_counts_empty_files() {
+        let td = TempDir::new();
+        fs::create_dir_all(td.path().join("a/b/c")).unwrap();
+        fs::create_dir_all(td.path().join("d")).unwrap();
+        assert_eq!(folder_has_files(&td.nav()), Some(false));
+
+        // A zero-byte file deep down is still a file.
+        write(&td.path().join("a/b/c/marker"), b"");
+        assert_eq!(folder_has_files(&td.nav()), Some(true));
+    }
+
+    #[test]
     fn folder_stats_totals_files_dirs_and_sizes() {
         let td = TempDir::new();
         write(&td.path().join("a.txt"), b"hello"); // 5 bytes
@@ -1172,6 +1359,83 @@ mod tests {
         let bus = s.find("Bus:       USB").expect("bus line");
         let cap = s.find("--- Capacity ---").expect("capacity");
         assert!(bus < cap, "{s}");
+    }
+
+    fn health(spare: u8, used: u8, media: u64, warn: u8) -> navigator_fs::NvmeHealth {
+        navigator_fs::NvmeHealth {
+            critical_warning: warn,
+            temperature_kelvin: 335,
+            available_spare: spare,
+            spare_threshold: 25,
+            percentage_used: used,
+            media_errors: media,
+            power_on_hours: 4554,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_healthy_drive_has_no_notes() {
+        let (s, spoken) = format_drive_health(&Ok(health(100, 3, 0, 0)));
+        assert!(s.starts_with("\n--- Health (SMART) ---\n"), "{s}");
+        assert!(s.contains("Status:    OK"), "{s}");
+        assert!(s.contains("Temperature: 62 °C"), "{s}");
+        assert!(!s.contains("Note:"), "{s}");
+        assert_eq!(
+            spoken,
+            "health: 100 percent spare, 3 percent worn, 0 integrity errors"
+        );
+    }
+
+    #[test]
+    fn early_spare_loss_and_integrity_errors_are_called_out() {
+        // The reading this screen was built for: C: on the dev machine.
+        let (s, _) = format_drive_health(&Ok(health(77, 1, 228, 0)));
+        assert!(s.contains("228 times this drive found stored data"), "{s}");
+        assert!(
+            s.contains("23% of the spare is gone with only 1% wear"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn spare_lost_to_normal_wear_is_not_flagged() {
+        let (s, _) = format_drive_health(&Ok(health(70, 25, 0, 0)));
+        assert!(!s.contains("Note:"), "{s}");
+    }
+
+    #[test]
+    fn critical_warning_bits_lead_and_are_spoken() {
+        let (s, spoken) = format_drive_health(&Ok(health(20, 1, 0, 0b1001)));
+        assert!(
+            s.contains("WARNING — spare capacity below the drive's threshold; drive has switched itself to read-only"),
+            "{s}"
+        );
+        assert!(spoken.starts_with("health warning: "), "{spoken}");
+    }
+
+    #[test]
+    fn a_usb_bridge_refusal_names_the_enclosure() {
+        let (s, spoken) = format_drive_health(&Err(navigator_fs::HealthError::Refused {
+            bus: "USB".into(),
+            code: 1,
+        }));
+        assert!(s.contains("USB enclosure didn't answer"), "{s}");
+        assert_eq!(spoken, "health not available");
+    }
+
+    #[test]
+    fn an_enclosure_needing_admin_points_at_the_button() {
+        let (s, spoken) = format_drive_health(&Err(navigator_fs::HealthError::NeedsAdmin {
+            bus: "USB".into(),
+        }));
+        assert!(s.contains("Read health as administrator button"), "{s}");
+        assert!(spoken.contains("administrator"), "{spoken}");
+        // The button label names the same thing the text points at.
+        assert_eq!(
+            HEALTH_ADMIN_BUTTON.replace('&', ""),
+            "Read health as administrator"
+        );
     }
 
     #[test]

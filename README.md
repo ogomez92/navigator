@@ -151,7 +151,7 @@ bar). Backups are still made on the command line; navigator only reads them.
   time: each listing reopens the repository over the network. A folder
   you have already opened is remembered for the session.
 - The repository opens on its **snapshot list**, one row per snapshot:
-  `2026-10-22 10:13 Documents [daily] 4f13f557` — when, what, tags, id.
+  `Documents [daily] 2026-10-22 10:13 4f13f557` — what, tags, when, id.
   Enter opens the folder that snapshot backed up; Backspace walks up.
 - **Restore = copy and paste.** Ctrl+C on files or folders in a snapshot,
   go to a local folder, Ctrl+V. If files already there differ from the

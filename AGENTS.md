@@ -98,17 +98,19 @@ Wrap-folder rule (`decide_dest`): if `[extraction] create_folder = false` OR the
 
 **Both 7z calls (`l` and `x`) MUST set `CREATE_NO_WINDOW`** via the local `no_console` helper. Without it 7z pops a console that steals focus from the listview every archive — same flag the rclone driver uses.
 
+**Every 7z call also gets a null stdin, and an encrypted archive asks for its password.** 7z prompts for a password on stdin, and with `CREATE_NO_WINDOW` nobody can see or answer it — an encrypted archive used to hang the extract worker forever. With stdin null the prompt reads EOF and 7z exits 255 with `Break signaled`; a password it was handed (`-p<pw>`) and refused shows as `Wrong password` (`Cannot open encrypted archive. Wrong password?` for encrypted headers, at open; `ERROR: Wrong password : <entry>` per file for contents-only encryption, *after* creating each output file empty). `password_state` classifies that stderr (the console strings are not localised). `run_extract` takes an `ask(name, retry)` closure — `spawn_extract` wires it to `app::ask_password(.., Kind::Archive, ..)`, which **sends** `WMAPP_PASSWORD` (shared with rustic) so the worker blocks on the modal; the window plays `SoundEvent::PasswordPrompt` as it opens, because a password box raised while the user is elsewhere is otherwise an op that looks hung. Header-encrypted archives ask at the listing; contents-only ones are spotted by `Encrypted = +` (`listing_is_encrypted`) and ask *before* `x`. The last password that worked is tried first on the next archive of the run (and a refusal of that one is not announced as "not accepted"); Cancel skips the archive and the run carries on. Two rules keep a wrong password from costing data: an encrypted archive that would unpack straight onto an existing top-level name gets a wrapper folder instead (`-y` would otherwise overwrite it with an empty file), and after a refusal the wrapper — or the single top-level entry, only if it didn't exist before — is removed before asking again. `an_encrypted_archive_asks_and_never_clobbers` pins all of it against the real 7z.
+
 The Extract worker deliberately does NOT call `state.refresh()`. The notify watcher already folds new files into the listing via `Model::append_entries`, which keeps existing sort order and lands fresh entries at the bottom — provided `general.new_items_at_bottom` is true (the default; guarded by `new_items_at_bottom_default_is_on`). Don't add a refresh; it would re-sort and lose the user's anchor.
 
 `opts.delete_when_extracted` only deletes on `7z x` exit-success. Failures keep the archive.
 
 **Extract holds an `OpGuard` and its children die with us.** `spawn_extract` counts it in `ops_in_flight` — without that, Alt+F4 closed the window mid-extract with no warning. Both 7z calls go through `run_child`, which registers the child with the process-wide kill-on-close job (`navigator_rclone::kill_child_with_process`). `Command::status()` hands back no `Child` to register, and an unregistered 7z outlives us, unpacking into a folder nobody is watching and never purging. `run_zip` uses the same helper.
 
-### File operations invariant
+### Which engine runs a file operation
 
-All mutations (copy, move, delete, rename) go through `navigator-rclone`. No direct `DeleteFileW`.
+Most mutations run through `navigator-rclone` (progress, cancel, error reports and the elevated retry live there); use a direct OS call when it is plainly the better tool. Moving a local item into `.trash` is a plain rename with rclone as the per-item fallback — see `CLAUDE.md`.
 
-The one exception is Ctrl+Alt+V (paste from the OS clipboard), which runs `SHFileOperationW` in a **detached child process** (`navigator --shell-op …`, see `shell_op.rs`) so the copy neither blocks the message pump nor dies when navigator closes. `CLAUDE.md`'s *Detached shell copy* section is authoritative.
+Ctrl+Alt+V (paste from the OS clipboard) runs `SHFileOperationW` in a **detached child process** (`navigator --shell-op …`, see `shell_op.rs`) so the copy neither blocks the message pump nor dies when navigator closes. `CLAUDE.md`'s *Detached shell copy* section is authoritative.
 
 > **This section is a summary. `CLAUDE.md` is the authoritative version** — see its *Conflict handling is mode-based, not per-item* and *Batching* sections. The per-item `Overwrite` / `Skip` prompt described in older revisions of this file no longer exists; `ItemChoice`, `prompt_item`, `BatchDecision` and `OverwritePolicy` were all deleted.
 

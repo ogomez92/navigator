@@ -20,6 +20,7 @@ pub mod compare_dialog;
 pub mod context_menu;
 pub mod dialog;
 pub mod dialogs;
+pub mod drive_health;
 pub mod drive_users;
 pub mod eject_report;
 pub mod elevated;
@@ -75,6 +76,18 @@ pub fn try_run_drive_users_helper(argv: &[String]) -> Option<i32> {
         Err(msg) => {
             tracing::error!("drive-users: {}", msg);
             Some(drive_users::EXIT_BAD_ARGS)
+        }
+    }
+}
+
+/// `navigator --drive-health <root> --out <file>`: the elevated SMART read
+/// for USB enclosures. Same rules as the drive-users helper.
+pub fn try_run_drive_health_helper(argv: &[String]) -> Option<i32> {
+    match drive_health::parse_helper_args(argv)? {
+        Ok((root, out)) => Some(drive_health::run_helper(&root, &out)),
+        Err(msg) => {
+            tracing::error!("drive-health: {}", msg);
+            Some(drive_health::EXIT_BAD_ARGS)
         }
     }
 }
