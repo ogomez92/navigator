@@ -139,17 +139,49 @@ pub fn now_ts() -> u64 {
         .unwrap_or(0)
 }
 
+/// A clip naming anything inside an encrypted folder. Held here, never
+/// written to `clipboard.json`: the decrypted names would sit next to the
+/// exe in plain text. The price is that a peer instance can't paste it.
+static PRIVATE_CLIP: parking_lot::Mutex<Option<ClipFile>> = parking_lot::Mutex::new(None);
+
 pub fn load_clip() -> ClipFile {
-    match std::fs::read_to_string(clip_path()) {
+    let file = match std::fs::read_to_string(clip_path()) {
         Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
         Err(_) => ClipFile::default(),
+    };
+    newer_clip(PRIVATE_CLIP.lock().clone(), file)
+}
+
+/// The private clip when it is at least as recent as the file's. Pure.
+fn newer_clip(private: Option<ClipFile>, file: ClipFile) -> ClipFile {
+    match private {
+        Some(p) if p.ts >= file.ts => p,
+        _ => file,
     }
 }
 
+/// Whether `c` names anything in an encrypted folder.
+fn mentions_vault(paths: &[String]) -> bool {
+    paths
+        .iter()
+        .any(|s| navigator_rclone::vault::is_vault_path_str(s))
+}
+
 pub fn save_clip(c: &ClipFile) {
+    if mentions_vault(&c.sources) {
+        *PRIVATE_CLIP.lock() = Some(c.clone());
+        return;
+    }
+    *PRIVATE_CLIP.lock() = None;
     if let Ok(s) = serde_json::to_string_pretty(c) {
         let _ = std::fs::write(clip_path(), s);
     }
+}
+
+/// Forget a clip that points into an encrypted folder — called when the
+/// folders lock, so a paste can't reach into one that is now locked.
+pub fn drop_private_clip() {
+    *PRIVATE_CLIP.lock() = None;
 }
 
 pub fn load_history() -> Vec<HistoryEntry> {
@@ -175,6 +207,16 @@ pub fn load_history() -> Vec<HistoryEntry> {
 /// peer-instance case the file format exists to support, and the window
 /// is one file write wide.
 pub fn push_history(entry: HistoryEntry) {
+    // The history file is plain JSON next to the exe; an operation inside
+    // an encrypted folder would put its decrypted names in it.
+    if mentions_vault(&entry.sources)
+        || entry
+            .dest
+            .as_deref()
+            .is_some_and(|d| mentions_vault(&[d.to_string()]))
+    {
+        return;
+    }
     let _ = history_writer().send(HistoryCmd::Push(entry));
 }
 
@@ -516,6 +558,49 @@ pub fn row_label(e: &HistoryEntry, status: UndoStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_newer_clip_wins_between_memory_and_file() {
+        let clip = |ts, s: &str| ClipFile {
+            sources: vec![s.into()],
+            cut: false,
+            ts,
+        };
+        assert_eq!(
+            newer_clip(Some(clip(5, "mem")), clip(4, "file")).sources[0],
+            "mem"
+        );
+        assert_eq!(
+            newer_clip(Some(clip(5, "mem")), clip(5, "file")).sources[0],
+            "mem"
+        );
+        assert_eq!(
+            newer_clip(Some(clip(5, "mem")), clip(6, "file")).sources[0],
+            "file"
+        );
+        assert_eq!(newer_clip(None, clip(1, "file")).sources[0], "file");
+    }
+
+    #[test]
+    fn vault_paths_are_told_from_ordinary_ones() {
+        use navigator_core::NavPath;
+        use navigator_rclone::vault;
+        vault::register(
+            "vault_clip_test",
+            &NavPath::new(r"C:\vault").unwrap(),
+            r"C:\vault",
+            vault::Secret::new("o".into()),
+        );
+        assert!(mentions_vault(&["vault_clip_test:taxes/2025.pdf".into()]));
+        assert!(mentions_vault(&[
+            NavPath::remote("vault_clip_test", "a").to_string()
+        ]));
+        assert!(!mentions_vault(&[
+            r"C:\proj\a.txt".into(),
+            "gdrive:a".into()
+        ]));
+        vault::forget("vault_clip_test");
+    }
 
     fn sources(n: usize) -> Vec<String> {
         (0..n).map(|i| format!(r"C:\proj\file{i}.txt")).collect()

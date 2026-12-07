@@ -17,6 +17,7 @@ use navigator_core::{ConflictMode, Entry, EntryKind, FileTime, NavPath};
 
 use crate::error::{ErrorCollector, RcloneError};
 use crate::log::{LogEvent, LogLevel};
+use crate::vault::VaultEnv;
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -559,7 +560,7 @@ impl RcloneDriver {
                 .join(" "),
         );
 
-        let mut child = cmd.spawn()?;
+        let mut child = cmd.spawn_with_vaults()?;
         #[cfg(windows)]
         job::assign(&child);
         let stdout = child.stdout.take().unwrap();
@@ -665,7 +666,7 @@ impl RcloneDriver {
             .collect();
         tracing::info!(target: "rclone.spawn", op_id = id, "rclone spawn: {}", argv.join(" "));
 
-        let mut child = cmd.spawn()?;
+        let mut child = cmd.spawn_with_vaults()?;
         // Tie this rclone child to the process-wide job object so it dies
         // with the navigator process instead of orphaning a half-finished
         // copy/move when the user closes the window mid-op.
@@ -780,7 +781,7 @@ impl RcloneDriver {
     /// Build a plain (non-JSON-log) command for one-shot queries like
     /// `listremotes` / `lsjson` — they return tidy stdout and would only
     /// be obscured by our transfer-tuning / JSON-log flags.
-    fn plain_command(&self) -> Command {
+    pub(crate) fn plain_command(&self) -> Command {
         let mut cmd = Command::new(&self.exe);
         #[cfg(windows)]
         {
@@ -796,7 +797,10 @@ impl RcloneDriver {
     /// (`%APPDATA%\rclone\rclone.conf` on Windows), so we don't pass
     /// `--config`.
     pub fn listremotes(&self) -> std::io::Result<Vec<String>> {
-        let out = self.plain_command().arg("listremotes").output()?;
+        let out = self
+            .plain_command()
+            .arg("listremotes")
+            .output_with_vaults()?;
         if !out.status.success() {
             return Err(std::io::Error::other(format!(
                 "rclone listremotes failed: {}",
@@ -823,7 +827,11 @@ impl RcloneDriver {
     /// sub-paths survive intact. Returned entries carry the same shape
     /// as `navigator-fs::read_dir`.
     pub fn lsjson(&self, target: &str) -> std::io::Result<Vec<Entry>> {
-        let out = self.plain_command().arg("lsjson").arg(target).output()?;
+        let out = self
+            .plain_command()
+            .arg("lsjson")
+            .arg(target)
+            .output_with_vaults()?;
         if !out.status.success() {
             return Err(std::io::Error::other(format!(
                 "rclone lsjson {} failed: {}",
@@ -875,7 +883,7 @@ impl RcloneDriver {
             .arg("--recursive")
             .arg("--no-modtime")
             .arg(target)
-            .output()?;
+            .output_with_vaults()?;
         if !out.status.success() {
             return Err(std::io::Error::other(format!(
                 "rclone lsjson --recursive {} failed: {}",
@@ -897,7 +905,7 @@ impl RcloneDriver {
             .arg("--stat")
             .arg("-M")
             .arg(target)
-            .output()?;
+            .output_with_vaults()?;
         if !out.status.success() {
             return Err(std::io::Error::other(format!(
                 "rclone lsjson --stat {} failed: {}",
@@ -940,7 +948,7 @@ impl RcloneDriver {
             .arg("size")
             .arg("--json")
             .arg(target)
-            .output()?;
+            .output_with_vaults()?;
         if !out.status.success() {
             return Err(std::io::Error::other(format!(
                 "rclone size {} failed: {}",
@@ -1213,6 +1221,13 @@ fn push_op_args(cmd: &mut Command, op: &Operation, dry_run: bool) {
 /// the op is purely remote (no local write to gate on UAC) or the op
 /// kind doesn't have a meaningful local dest (e.g. Delete to a remote).
 pub fn local_dest_dir(op: &Operation) -> Option<std::path::PathBuf> {
+    // The elevated retry runs rclone under `runas`, which starts it with a
+    // fresh environment: an unlocked vault (defined only in the
+    // environment of our own children) doesn't exist there. Offering a
+    // UAC prompt that is certain to fail would be worse than not asking.
+    if touches_vault(op) {
+        return None;
+    }
     let nav = match op {
         Operation::Copy { dest_dir, .. } => dest_dir,
         Operation::Move { dest_dir, .. } => dest_dir,
@@ -1408,6 +1423,34 @@ pub fn op_args(op: &Operation, dry_run: bool) -> Vec<String> {
 /// Turn a `NavPath` into the string rclone wants on the command line.
 /// Remote paths are rewritten as `remote:sub/path`; local paths fall
 /// through to `path_arg` (which already handles Windows `C:\...`).
+/// Does `op` read or write inside an encrypted vault?
+fn touches_vault(op: &Operation) -> bool {
+    let v = |p: &NavPath| crate::vault::vault_of(p).is_some();
+    match op {
+        Operation::Copy {
+            sources, dest_dir, ..
+        }
+        | Operation::Move {
+            sources, dest_dir, ..
+        } => sources.iter().any(v) || v(dest_dir),
+        Operation::CopyBatch {
+            src_root, dest_dir, ..
+        }
+        | Operation::MoveBatch {
+            src_root, dest_dir, ..
+        } => v(src_root) || v(dest_dir),
+        Operation::Rename { src, dst }
+        | Operation::CopyTo { src, dst }
+        | Operation::CopyToInPlace { src, dst }
+        | Operation::RusticRestore { src, dst, .. }
+        | Operation::SyncDir { src, dst, .. } => v(src) || v(dst),
+        Operation::Delete { targets, .. } => targets.iter().any(v),
+        Operation::Mkdir { dir } => v(dir),
+        Operation::Touch { file } => v(file),
+        Operation::RusticBackup { sources, .. } => sources.iter().any(v),
+    }
+}
+
 fn nav_arg(p: &NavPath) -> String {
     if let Some(s) = p.rclone_arg() {
         return s;

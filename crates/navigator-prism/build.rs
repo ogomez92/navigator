@@ -119,12 +119,16 @@ fn main() {
 }
 
 fn target_bin_dir() -> Option<PathBuf> {
-    // OUT_DIR = target/<profile>/build/<crate>-<hash>/out
-    // Go up to target/<profile>.
+    // OUT_DIR is target/<profile>/build/<crate>-<hash>/out on older cargo
+    // and target/<profile>/build/<crate>/<hash>/out since cargo's newer
+    // build-dir layout, so a fixed number of `parent()` hops lands in the
+    // wrong place on one of them (it did: prism.dll went to
+    // target/release/build/, the install script found none, and the
+    // installed exe ran against a stale DLL). The profile directory is the
+    // parent of the nearest ancestor named `build`, in both.
     let out_dir = PathBuf::from(env::var_os("OUT_DIR")?);
-    let mut p: &Path = &out_dir;
-    for _ in 0..3 {
-        p = p.parent()?;
-    }
-    Some(p.to_path_buf())
+    let build = out_dir
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))?;
+    build.parent().map(Path::to_path_buf)
 }

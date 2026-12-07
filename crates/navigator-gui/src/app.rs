@@ -419,7 +419,7 @@ impl AppState {
 
     /// Mint an [`OpGuard`] tied to this state's in-flight counter. Held by
     /// each op worker for its lifetime so `ops_in_flight` stays accurate.
-    fn op_guard(&self) -> OpGuard {
+    pub(crate) fn op_guard(&self) -> OpGuard {
         OpGuard::new(self.ops_in_flight.clone())
     }
 
@@ -632,8 +632,28 @@ impl AppState {
             ask_password(target, crate::password_dialog::Kind::Rustic, repo, retry)
         }));
     }
-    fn hwnd(&self) -> Option<HwndSend> {
+    pub(crate) fn hwnd(&self) -> Option<HwndSend> {
         *self.hwnd.lock()
+    }
+
+    /// A strong handle to this state, for a worker that must outlive the
+    /// call that spawned it.
+    pub(crate) fn arc(&self) -> Option<Arc<AppState>> {
+        self.self_weak.get().and_then(Weak::upgrade)
+    }
+
+    /// The folder the user is in, or is on the way to.
+    pub(crate) fn current_folder(&self) -> Option<NavPath> {
+        let target = self.nav_target.lock();
+        effective_folder(target.as_ref(), self.model.cwd().as_ref()).cloned()
+    }
+
+    /// Disarm what back/forward/up primed for a navigation that ended up
+    /// not happening (an unlock prompt the user cancelled), so the next
+    /// real one records history and chimes normally.
+    pub(crate) fn clear_nav_arming(&self) {
+        *self.suppress_history.lock() = false;
+        *self.next_nav_sound.lock() = SoundEvent::Navigate;
     }
 
     /// Public accessor for the main-window HWND. Modules that schedule
@@ -664,6 +684,12 @@ impl AppState {
             warn!("navigate before hwnd set; dropping");
             return;
         };
+        // Into an encrypted folder that has locked since (Back, Forward, a
+        // jump): ask for its password, then come here. Without this rclone
+        // answers "didn't find section in config file".
+        if self.intercept_locked_vault(&path) {
+            return;
+        }
         // Consume the armed cue unconditionally — even on the silent
         // paths below — so a refresh can never leave a stale "went back"
         // primed for the next real navigation.
@@ -906,6 +932,14 @@ impl AppState {
             }
         };
 
+        if navigator_rclone::vault::vault_of(&target).is_some() {
+            self.play(SoundEvent::Error);
+            self.say(
+                "hotspots are saved in config.toml, so they can't point inside an encrypted folder",
+                true,
+            );
+            return;
+        }
         let display = target.to_string();
         self.config.with_mut(|c| {
             if idx < c.hotspots.len() {
@@ -953,6 +987,11 @@ impl AppState {
 
     pub fn navigate_up(&self) {
         if let Some(cwd) = self.model.cwd() {
+            // Up from an encrypted folder's root: back to the folder that
+            // holds it, on its row — not to the list of rclone remotes.
+            if self.vault_navigate_up(&cwd) {
+                return;
+            }
             if cwd.is_this_pc() {
                 // Already above drives — nothing to pop to.
                 self.say("at this pc", false);
@@ -3060,7 +3099,12 @@ impl AppState {
             .join("\r\n");
 
         let n = paths.len();
-        match set_clipboard_text(self.main_hwnd(), &text) {
+        // Names inside an encrypted folder are kept out of Windows'
+        // clipboard history and cloud clipboard.
+        let private = paths
+            .iter()
+            .any(|p| navigator_rclone::vault::vault_of(p).is_some());
+        match set_clipboard_text_with(self.main_hwnd(), &text, private) {
             Ok(()) => {
                 let msg = if n == 1 {
                     "path copied".to_string()
@@ -4292,7 +4336,7 @@ fn confirm_remote_delete(parent: Option<HWND>, targets: &[NavPath]) -> bool {
 
 /// Yes/No warning dialog that defaults to **No**, so an absent-minded
 /// Enter declines. Used wherever the answer destroys data with no undo.
-fn confirm_default_no(parent: Option<HWND>, title: &str, body: &str) -> bool {
+pub(crate) fn confirm_default_no(parent: Option<HWND>, title: &str, body: &str) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO,
         MessageBoxW,
@@ -7008,6 +7052,17 @@ pub(crate) fn set_clipboard_text(
     hwnd: Option<windows::Win32::Foundation::HWND>,
     text: &str,
 ) -> std::io::Result<()> {
+    set_clipboard_text_with(hwnd, text, false)
+}
+
+/// [`set_clipboard_text`], and with `private` also the formats that keep
+/// the text out of clipboard history (Win+V), cloud clipboard sync, and
+/// clipboard monitors that honour them — what password managers set.
+pub(crate) fn set_clipboard_text_with(
+    hwnd: Option<windows::Win32::Foundation::HWND>,
+    text: &str,
+    private: bool,
+) -> std::io::Result<()> {
     use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -7036,15 +7091,54 @@ pub(crate) fn set_clipboard_text(
             let _ = GlobalUnlock(hmem);
 
             match SetClipboardData(CF_UNICODETEXT.0.into(), Some(HANDLE(hmem.0))) {
-                Ok(_) => Ok(()), // ownership transferred — don't free.
+                Ok(_) => {} // ownership transferred — don't free.
                 Err(e) => {
                     let _ = GlobalFree(Some(hmem));
-                    Err(io_err(e))
+                    return Err(io_err(e));
                 }
             }
+            if private {
+                mark_clipboard_private();
+            }
+            Ok(())
         })();
         let _ = CloseClipboard();
         result
+    }
+}
+
+/// Add the clipboard formats that ask Windows (and well-behaved clipboard
+/// tools) not to keep or sync what is on the clipboard. Must run while the
+/// clipboard is open, after the data is set. Best effort.
+unsafe fn mark_clipboard_private() {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{RegisterClipboardFormatW, SetClipboardData};
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows::core::w;
+
+    let formats = [
+        (w!("ExcludeClipboardContentFromMonitorProcessing"), None),
+        (w!("CanIncludeInClipboardHistory"), Some(0u32)),
+        (w!("CanUploadToCloudClipboard"), Some(0u32)),
+    ];
+    for (name, dword) in formats {
+        unsafe {
+            let fmt = RegisterClipboardFormatW(name);
+            if fmt == 0 {
+                continue;
+            }
+            let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, 4) else {
+                continue;
+            };
+            let dst = GlobalLock(hmem) as *mut u32;
+            if !dst.is_null() {
+                *dst = dword.unwrap_or(0);
+                let _ = GlobalUnlock(hmem);
+            }
+            if SetClipboardData(fmt, Some(HANDLE(hmem.0))).is_err() {
+                let _ = GlobalFree(Some(hmem));
+            }
+        }
     }
 }
 
@@ -7299,6 +7393,15 @@ fn scan_worker(
                 } else if path.is_remote() {
                     let target = path.rclone_arg().unwrap_or_default();
                     match rclone.lsjson(&target) {
+                        // A vault's password-check file is bookkeeping, not
+                        // the user's; deleting it would only weaken the check.
+                        Ok(mut e)
+                            if path.is_remote_root()
+                                && navigator_rclone::vault::vault_of(&path).is_some() =>
+                        {
+                            e.retain(|x| x.name != navigator_rclone::vault::CHECK_NAME);
+                            e
+                        }
                         Ok(e) => e,
                         Err(e) => {
                             error!("rclone lsjson {}: {}", target, e);
@@ -7461,6 +7564,9 @@ pub fn run(cfg: AppConfig) -> windows::core::Result<i32> {
         );
     }
     let rc = run_message_loop(window.hwnd);
+    // Forget every vault key and delete the decrypted copies of opened
+    // vault files before the process goes.
+    state.shutdown_vaults();
     // Operation history is written on its own thread so a big copy doesn't
     // stall Ctrl+C; `main` exits the process immediately after this
     // returns, so drain the queue before that kills the writer.

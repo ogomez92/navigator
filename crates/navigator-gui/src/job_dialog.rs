@@ -265,6 +265,16 @@ fn read_job(d: &Data) -> Job {
 /// job's sources are local, and nothing is a path inside a backup.
 pub fn check(job: &Job, taken: &[String]) -> Result<(), String> {
     job.validate(taken)?;
+    // Jobs are saved in config.toml: an encrypted folder's decrypted names
+    // would sit there in plain text, under a remote name that only lasts
+    // until navigator closes anyway.
+    for s in job.sources.iter().chain(std::iter::once(&job.dest)) {
+        if navigator_rclone::vault::is_vault_path_str(s) {
+            return Err(format!(
+                "{s} is inside an encrypted folder; jobs are saved in config.toml, so they can't name anything in one"
+            ));
+        }
+    }
     for s in &job.sources {
         let p = crate::jobs::parse_path(s).map_err(|e| format!("source {e}"))?;
         if p.is_rustic() {

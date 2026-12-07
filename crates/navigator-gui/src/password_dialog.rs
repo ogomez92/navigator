@@ -46,6 +46,8 @@ pub enum Kind {
     Rustic,
     /// An encrypted archive being extracted; the subject is its file name.
     Archive,
+    /// An encrypted folder (rclone crypt vault); the subject is the folder.
+    Vault,
 }
 
 impl Kind {
@@ -53,6 +55,7 @@ impl Kind {
         match self {
             Kind::Rustic => "Backup password — navigator",
             Kind::Archive => "Archive password — navigator",
+            Kind::Vault => "Encrypted folder password — navigator",
         }
     }
 
@@ -60,6 +63,7 @@ impl Kind {
         match self {
             Kind::Rustic => format!("rustic repository {}", subject),
             Kind::Archive => format!("{} is password protected.", subject),
+            Kind::Vault => format!("{} is an encrypted folder.", subject),
         }
     }
 
@@ -67,6 +71,9 @@ impl Kind {
         match self {
             Kind::Rustic => "Kept in memory until navigator closes; never saved.",
             Kind::Archive => "Also tried on the rest of this extraction; never saved.",
+            Kind::Vault => {
+                "Kept in memory until the folder is locked (File menu, idle time, or locking Windows); never saved."
+            }
         }
     }
 
@@ -76,6 +83,7 @@ impl Kind {
             (_, true) => "password not accepted",
             (Kind::Rustic, false) => "backup password needed",
             (Kind::Archive, false) => "archive password needed",
+            (Kind::Vault, false) => "encrypted folder password needed",
         }
     }
 }
@@ -290,7 +298,7 @@ fn mkbutton(parent: HWND, text: &str, x: i32, y: i32, w: i32, h: i32, id: u16) -
     }
 }
 
-fn get_text(h: HWND) -> String {
+pub(crate) fn get_text(h: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(h);
         if len <= 0 {
@@ -298,9 +306,16 @@ fn get_text(h: HWND) -> String {
         }
         let mut buf = vec![0u16; (len + 1) as usize];
         let got = GetWindowTextW(h, &mut buf);
-        if got <= 0 {
-            return String::new();
+        let text = if got <= 0 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&buf[..got as usize])
+        };
+        // The buffer held a password; don't hand it back to the allocator
+        // with the text still in it.
+        for c in buf.iter_mut() {
+            std::ptr::write_volatile(c, 0);
         }
-        String::from_utf16_lossy(&buf[..got as usize])
+        text
     }
 }

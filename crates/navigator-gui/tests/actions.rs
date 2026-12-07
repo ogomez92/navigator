@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use navigator_config::{ShortcutAction, ShortcutChord};
-use navigator_gui::actions::{expand, expand_args};
+use navigator_gui::actions::{expand, expand_args, working_dir};
 
 #[test]
 fn path_substitution_uses_full_string() {
@@ -107,4 +107,20 @@ fn unknown_braced_tokens_left_alone() {
     // Forward-compat: a template with an unknown `{foo}` must not explode.
     let r = expand("{foo}/{name}", Path::new(r"C:\x\y.txt"), false);
     assert_eq!(r, "{foo}/y.txt");
+}
+
+#[test]
+fn working_dir_is_the_folder_when_it_exists_locally() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let file = tmp.path().join("a.txt");
+    assert_eq!(working_dir(tmp.path(), true), Some(tmp.path()));
+    // A file starts its program in the folder holding it.
+    assert_eq!(working_dir(&file, false), Some(tmp.path()));
+}
+
+#[test]
+fn working_dir_is_none_for_synthetic_paths() {
+    // A remote path is a sentinel no process can start in.
+    let remote = Path::new(r"\?\NavigatorRemote\mac\Downloads\x.txt");
+    assert_eq!(working_dir(remote, false), None);
 }

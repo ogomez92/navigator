@@ -51,6 +51,7 @@ pub struct Config {
     pub rclone: Rclone,
     pub extraction: Extraction,
     pub rustic: Rustic,
+    pub vault: Vault,
     pub sounds: Sounds,
     pub recent_paths: Vec<String>,
     #[serde(default = "shortcuts::default_actions")]
@@ -79,6 +80,7 @@ impl Default for Config {
             rclone: Rclone::default(),
             extraction: Extraction::default(),
             rustic: Rustic::default(),
+            vault: Vault::default(),
             sounds: Sounds::default(),
             recent_paths: Vec::new(),
             shortcuts: shortcuts::default_actions(),
@@ -258,6 +260,27 @@ impl Default for Rustic {
             exe: "rustic".into(),
             profile: String::new(),
             password_file: String::new(),
+        }
+    }
+}
+
+/// Encrypted folders (rclone crypt vaults). No Options tab — hand-edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Vault {
+    /// Lock every unlocked vault once the computer has had no keyboard or
+    /// mouse input for this many minutes. `0` = never by idle time.
+    pub auto_lock_minutes: u32,
+    /// Lock every vault when Windows is locked (Win+L), the session is
+    /// switched away from, or the machine goes to sleep.
+    pub lock_with_windows: bool,
+}
+
+impl Default for Vault {
+    fn default() -> Self {
+        Self {
+            auto_lock_minutes: 10,
+            lock_with_windows: true,
         }
     }
 }

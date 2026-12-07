@@ -25,6 +25,7 @@ pub mod log;
 pub mod op;
 pub mod robocopy;
 pub mod rustic;
+pub mod vault;
 
 pub use encoding::{to_standard_name, to_standard_path};
 pub use error::{ErrorCollector, ErrorKind, RcloneError};

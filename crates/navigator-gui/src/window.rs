@@ -27,12 +27,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ACCEL, AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateAcceleratorTableW, CreateMenu,
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_ROOT,
     GWLP_USERDATA, GetAncestor, GetClientRect, GetMessageW, GetWindowLongPtrW, HCURSOR, HICON,
-    HMENU, IDC_ARROW, IDI_APPLICATION, IsDialogMessageW, LoadCursorW, LoadIconW, MF_CHECKED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetMenu, SetWindowLongPtrW, SetWindowTextW, TranslateAcceleratorW,
-    TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
-    WM_KEYDOWN, WM_NOTIFY, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CHILD,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    HMENU, IDC_ARROW, IDI_APPLICATION, IsDialogMessageW, KillTimer, LoadCursorW, LoadIconW,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowTextW,
+    TranslateAcceleratorW, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_NOTIFY, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_BORDER,
+    WS_CHILD, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -120,6 +120,17 @@ pub type PermanentDeleteSurvey = (
     Option<String>,
     Option<navigator_core::NavPath>,
 );
+
+/// The idle check for encrypted folders: how often, and its timer id.
+const VAULT_TIMER_ID: usize = 0x5641;
+const VAULT_TIMER_MS: u32 = 30_000;
+const WM_TIMER: u32 = 0x0113;
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const WTS_CONSOLE_DISCONNECT: u32 = 0x2;
+const WTS_REMOTE_DISCONNECT: u32 = 0x4;
+const WTS_SESSION_LOCK: u32 = 0x7;
+const PBT_APMSUSPEND: u32 = 0x4;
 
 const IDC_LISTVIEW: u16 = 1001;
 const IDC_ADDRESS: u16 = 1002;
@@ -462,6 +473,10 @@ pub enum Commands {
     NewJob = 157,
     // Help menu
     About = 160,
+    // File menu: encrypted folders (rclone crypt vaults). Menu-only.
+    NewVault = 170,
+    OpenVault = 171,
+    LockVaults = 172,
     // Shortcut/Action dynamic range
     ActionBase = 0x4000,
 }
@@ -525,6 +540,25 @@ fn build_menu() -> HMENU {
             MF_STRING,
             Commands::CompareTrees as usize,
             w!("&Compare trees…"),
+        );
+        let _ = AppendMenuW(file, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            file,
+            MF_STRING,
+            Commands::NewVault as usize,
+            w!("New &encrypted folder…"),
+        );
+        let _ = AppendMenuW(
+            file,
+            MF_STRING,
+            Commands::OpenVault as usize,
+            w!("Open as encrypted fol&der…"),
+        );
+        let _ = AppendMenuW(
+            file,
+            MF_STRING,
+            Commands::LockVaults as usize,
+            w!("&Lock encrypted folders"),
         );
         let _ = AppendMenuW(file, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
@@ -949,6 +983,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
             sync_menu_checks(hwnd, &state);
             state.set_hwnd(hwnd);
+            // Encrypted folders lock after idle time (checked on a timer)
+            // and with Windows (session lock / disconnect, below).
+            SetTimer(Some(hwnd), VAULT_TIMER_ID, VAULT_TIMER_MS, None);
+            let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(
+                hwnd,
+                windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION,
+            );
             state.navigate(state.initial_path.clone());
             listview.focus();
             LRESULT(0)
@@ -1274,6 +1315,36 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             DefWindowProcW(hwnd, msg, wp, lp)
         },
 
+        WM_TIMER if wp.0 == VAULT_TIMER_ID => unsafe {
+            if let Some(data) = window_data(hwnd) {
+                data.state.vault_idle_tick();
+            }
+            LRESULT(0)
+        },
+
+        WM_WTSSESSION_CHANGE => unsafe {
+            // Windows locked (Win+L), or the session switched away from or
+            // disconnected: whoever sits down next must not find an open
+            // vault.
+            if matches!(wp.0 as u32, WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT | WTS_SESSION_LOCK)
+                && let Some(data) = window_data(hwnd)
+                && data.state.config.read().vault.lock_with_windows
+            {
+                data.state.auto_lock_vaults("Windows was locked");
+            }
+            LRESULT(0)
+        },
+
+        WM_POWERBROADCAST => unsafe {
+            if wp.0 as u32 == PBT_APMSUSPEND
+                && let Some(data) = window_data(hwnd)
+                && data.state.config.read().vault.lock_with_windows
+            {
+                data.state.auto_lock_vaults("the computer went to sleep");
+            }
+            LRESULT(1)
+        },
+
         WM_CLOSE => unsafe {
             // Warn before tearing down in-flight rclone transfers. Closing
             // the window ends the process, which closes the job-object
@@ -1284,12 +1355,29 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 if n > 0 && !confirm_close_with_ops(hwnd, n) {
                     return LRESULT(0);
                 }
+                // Closing deletes the decrypted copies of opened vault
+                // files; edits not yet uploaded into the vault go with them.
+                let unsaved = data.state.remote_cache.unsaved_vault_files(None);
+                if !unsaved.is_empty()
+                    && !crate::app::confirm_default_no(
+                        Some(hwnd),
+                        "Close navigator",
+                        &format!(
+                            "{} opened file(s) from an encrypted folder have changes that are not saved into it yet. Closing deletes the decrypted copies and those changes are lost. Close anyway?",
+                            unsaved.len()
+                        ),
+                    )
+                {
+                    return LRESULT(0);
+                }
             }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         },
 
         WM_DESTROY => unsafe {
+            let _ = KillTimer(Some(hwnd), VAULT_TIMER_ID);
+            let _ = windows::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification(hwnd);
             let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
             if raw != 0 {
                 let _ = Box::from_raw(raw as *mut WindowData);
@@ -1597,7 +1685,14 @@ fn activate_index(state: &Arc<AppState>, idx: usize) {
         return;
     }
     if entry.is_dir() {
-        state.navigate(cwd.join(&entry.name));
+        let path = cwd.join(&entry.name);
+        // An encrypted folder: ask for its password and show it decrypted,
+        // rather than a listing of encrypted names.
+        if crate::vault_ops::is_vault_folder(&path) {
+            state.enter_vault_folder(path);
+            return;
+        }
+        state.navigate(path);
     } else {
         state.open_file(cwd.join(&entry.name));
     }
@@ -1999,6 +2094,9 @@ fn handle_command(hwnd: HWND, data: &WindowData, cmd: u16, ctrl: HWND) {
         x if x == Commands::DumpTree as u16 => data.state.op_dump_tree(),
         x if x == Commands::SpaceBreakdown as u16 => data.state.op_space_breakdown(),
         x if x == Commands::CompareTrees as u16 => data.state.op_compare_trees(),
+        x if x == Commands::NewVault as u16 => data.state.op_new_vault(),
+        x if x == Commands::OpenVault as u16 => data.state.op_open_vault(),
+        x if x == Commands::LockVaults as u16 => data.state.op_lock_vaults(),
         x if x == Commands::OpenRustic as u16 => data.state.op_open_rustic(),
         x if x == Commands::Duplicate as u16 => data.state.op_duplicate(),
         x if x == Commands::Jobs as u16 => data.state.op_jobs(),

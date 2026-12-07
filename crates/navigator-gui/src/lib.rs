@@ -52,6 +52,8 @@ pub mod space_window;
 pub mod spacemap;
 pub mod speech;
 pub mod tempsweep;
+pub mod vault_dialog;
+pub mod vault_ops;
 pub mod viewer;
 pub mod watcher;
 pub mod window;

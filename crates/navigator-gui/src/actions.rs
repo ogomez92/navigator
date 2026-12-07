@@ -38,14 +38,29 @@ pub fn expand_args(action: &ShortcutAction, target: &Path, is_dir: bool) -> Vec<
         .collect()
 }
 
+/// The working directory an action's program starts in: `{folder}`, when
+/// that is a real local directory. Remote and backup paths are synthetic
+/// (`\\?\Navigator…`) and get none — the child inherits ours.
+pub fn working_dir(target: &Path, is_dir: bool) -> Option<&Path> {
+    let folder = if is_dir { target } else { target.parent()? };
+    folder.is_dir().then_some(folder)
+}
+
 /// Launch the configured program. Probes `target` with `Path::is_dir` to
 /// pick the `{folder}` substitution. Returns any I/O error from `spawn`.
+///
+/// The child also *starts in* `{folder}`, so a terminal that opens where it
+/// was launched needs no folder argument at all (cmd, PowerShell, most
+/// third-party terminals); one that takes a flag or a path still gets it
+/// through `args`, e.g. `wt.exe -d {folder}` or `accessterm.exe {folder}`.
 pub fn spawn_action(action: &ShortcutAction, target: &NavPath) -> std::io::Result<()> {
     let p = target.as_path();
     let is_dir = p.is_dir();
     let args = expand_args(action, p, is_dir);
-    std::process::Command::new(&action.command)
-        .args(&args)
-        .spawn()
-        .map(|_| ())
+    let mut cmd = std::process::Command::new(&action.command);
+    cmd.args(&args);
+    if let Some(dir) = working_dir(p, is_dir) {
+        cmd.current_dir(dir);
+    }
+    cmd.spawn().map(|_| ())
 }

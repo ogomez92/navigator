@@ -42,8 +42,14 @@ pub const ROBOCOPY_LOG_PREFIX: &str = navigator_rclone::robocopy::LOG_PREFIX;
 /// The `--glob-file` of a rustic restore with excludes. Same arrangement
 /// as robocopy's log: named by the driver, listed here.
 pub const RUSTIC_GLOB_PREFIX: &str = navigator_rclone::rustic::GLOB_PREFIX;
+/// The *folder* decrypted copies of opened vault files are staged in
+/// (`crate::remote_cache`). The one directory artifact, and the one swept
+/// without a grace period: nobody but its own process ever reads it, and
+/// what it holds is plaintext that should not outlive a crash by a minute.
+pub const VAULT_STAGE_PREFIX: &str = "navigator-vault-";
 
-const PREFIXES: [&str; 7] = [
+const PREFIXES: [&str; 8] = [
+    VAULT_STAGE_PREFIX,
     FILES_FROM_PREFIX,
     SHELL_OP_PREFIX,
     ELEVATED_LOG_PREFIX,
@@ -90,6 +96,9 @@ pub fn is_stale(name: &str, age: Duration, our_pid: u32, alive: impl Fn(u32) -> 
     let Some(pid) = owner_pid(name) else {
         return false;
     };
+    if name.starts_with(VAULT_STAGE_PREFIX) {
+        return pid != our_pid && (age >= MAX_AGE || !alive(pid));
+    }
     if age < GRACE {
         return false;
     }
@@ -116,10 +125,12 @@ pub fn sweep_dir(dir: &Path, our_pid: u32, alive: impl Fn(u32) -> bool) -> usize
         if owner_pid(name).is_none() {
             continue;
         }
-        // Files only: every artifact is one, and a directory that happens
-        // to match a prefix is not something we put there.
+        // Files only — except the vault staging folder, the one artifact
+        // that is a directory. A directory matching any other prefix is
+        // not something we put there.
         let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
+        let vault_dir = name.starts_with(VAULT_STAGE_PREFIX);
+        if meta.is_dir() != vault_dir || meta.is_symlink() {
             continue;
         }
         let age = meta
@@ -128,6 +139,14 @@ pub fn sweep_dir(dir: &Path, our_pid: u32, alive: impl Fn(u32) -> bool) -> usize
             .and_then(|m| now.duration_since(m).ok())
             .unwrap_or_default();
         if !is_stale(name, age, our_pid, &alive) {
+            continue;
+        }
+        if vault_dir {
+            // Removes the folder itself too, once it is empty.
+            crate::remote_cache::remove_tree_reporting(&entry.path());
+            if !entry.path().exists() {
+                reaped += 1;
+            }
             continue;
         }
         match std::fs::remove_file(entry.path()) {
@@ -191,6 +210,33 @@ mod tests {
     const OLD: Duration = Duration::from_secs(3600);
     const DEAD: fn(u32) -> bool = |_| false;
     const LIVE: fn(u32) -> bool = |_| true;
+
+    #[test]
+    fn a_vault_stage_folder_goes_as_soon_as_its_owner_is_gone() {
+        // No grace period: what it holds is decrypted.
+        let name = format!("{VAULT_STAGE_PREFIX}4242");
+        assert!(is_stale(&name, Duration::from_secs(1), 1, DEAD));
+        assert!(!is_stale(&name, OLD, 1, LIVE));
+        assert!(!is_stale(&name, OLD, 4242, DEAD), "our own is never swept");
+    }
+
+    #[test]
+    fn sweep_removes_a_dead_owners_vault_stage_folder_with_its_contents() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dead = tmp.path().join(format!("{VAULT_STAGE_PREFIX}4242"));
+        std::fs::create_dir_all(dead.join("vault_x").join("docs")).unwrap();
+        std::fs::write(
+            dead.join("vault_x").join("docs").join("plain.txt"),
+            "secret",
+        )
+        .unwrap();
+        let ours = tmp.path().join(format!("{VAULT_STAGE_PREFIX}7"));
+        std::fs::create_dir_all(&ours).unwrap();
+        let n = sweep_dir(tmp.path(), 7, |_| false);
+        assert_eq!(n, 1);
+        assert!(!dead.exists());
+        assert!(ours.exists());
+    }
 
     #[test]
     fn owner_pid_reads_every_producer_name() {

@@ -8,6 +8,14 @@
 //!
 //! State is per-process: records vanish when the app exits, but the
 //! staged files themselves stay (same "no auto-purge" stance as `.trash`).
+//!
+//! **Files from an encrypted vault are the exception.** A staged copy is
+//! the decrypted file, so it goes to its own per-process folder in
+//! `%TEMP%` (`navigator-vault-<pid>`, see [`crate::tempsweep`]) instead of
+//! `.remote-cache`, and is deleted — with anything the editor left beside
+//! it — when the vault locks ([`RemoteCache::purge_vault`]), when
+//! navigator exits ([`RemoteCache::purge_all_vaults`]), and by the startup
+//! sweep after a crash.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -38,8 +46,20 @@ pub struct StageRecord {
 /// Process-wide cache. Held as `Arc<RemoteCache>` on `AppState`.
 pub struct RemoteCache {
     pub root: PathBuf,
+    /// Where decrypted copies of vault files are staged. Created on first
+    /// use, never at startup.
+    pub vault_root: PathBuf,
     pub records: Arc<Mutex<HashMap<PathBuf, StageRecord>>>,
     watcher: Mutex<Option<RecommendedWatcher>>,
+    /// Whether `vault_root` has been added to the watcher.
+    vault_watched: Mutex<bool>,
+}
+
+/// What [`RemoteCache::purge_vault`] could not delete.
+#[derive(Debug, Default)]
+pub struct PurgeOutcome {
+    /// Files still there (open in an editor that holds them, usually).
+    pub left: Vec<PathBuf>,
 }
 
 impl RemoteCache {
@@ -48,11 +68,80 @@ impl RemoteCache {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(".remote-cache");
         let _ = std::fs::create_dir_all(&root);
+        let vault_root = std::env::temp_dir().join(format!(
+            "{}{}",
+            crate::tempsweep::VAULT_STAGE_PREFIX,
+            std::process::id()
+        ));
         Self {
             root,
+            vault_root,
             records: Arc::new(Mutex::new(HashMap::new())),
             watcher: Mutex::new(None),
+            vault_watched: Mutex::new(false),
         }
+    }
+
+    /// Is `remote_name` an encrypted vault, whose files must not be staged
+    /// in `.remote-cache`?
+    fn is_vault(remote_name: &str) -> bool {
+        navigator_rclone::vault::is_vault(remote_name)
+    }
+
+    /// Delete every decrypted copy staged from vault `name`, and forget
+    /// them. Whatever an editor still holds open is reported, and goes at
+    /// exit or on the next start instead.
+    pub fn purge_vault(&self, name: &str) -> PurgeOutcome {
+        self.records.lock().retain(|_, r| {
+            r.remote
+                .remote_parts()
+                .is_none_or(|(n, _)| !n.eq_ignore_ascii_case(name))
+        });
+        let dir = self.vault_root.join(sanitize_component(name));
+        remove_tree_reporting(&dir)
+    }
+
+    /// Delete the whole vault staging folder. Called once, on the way out.
+    pub fn purge_all_vaults(&self) -> PurgeOutcome {
+        // Stop watching first: the watcher holds the folder open.
+        if *self.vault_watched.lock()
+            && let Some(w) = self.watcher.lock().as_mut()
+        {
+            let _ = w.unwatch(&self.vault_root);
+        }
+        self.records.lock().retain(|_, r| {
+            r.remote
+                .remote_parts()
+                .is_none_or(|(n, _)| !Self::is_vault(&n))
+        });
+        remove_tree_reporting(&self.vault_root)
+    }
+
+    /// Staged copies from vault `name` (or any vault, for `None`) that hold
+    /// changes not yet written back: saved since the last upload, or with
+    /// an upload prompt / failed upload still open.
+    pub fn unsaved_vault_files(&self, name: Option<&str>) -> Vec<PathBuf> {
+        let g = self.records.lock();
+        let mut out: Vec<PathBuf> = g
+            .iter()
+            .filter(|(_, r)| {
+                r.remote.remote_parts().is_some_and(|(n, _)| match name {
+                    Some(want) => n.eq_ignore_ascii_case(want),
+                    None => Self::is_vault(&n),
+                })
+            })
+            .filter(|(p, r)| {
+                let now = p.metadata().ok().and_then(|m| m.modified().ok());
+                r.prompting
+                    || match (now, r.last_known_mtime) {
+                        (Some(a), Some(b)) => a > b,
+                        _ => false,
+                    }
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
+        out.sort();
+        out
     }
 
     /// Staging path for `remote:sub`. Preserves the sub-path layout so
@@ -60,7 +149,15 @@ impl RemoteCache {
     /// keeps the extension intact so ShellExecute picks the right
     /// association. Creates parent dirs.
     pub fn stage_path_for(&self, remote_name: &str, sub: &str) -> PathBuf {
-        let mut p = self.root.clone();
+        let mut p = if Self::is_vault(remote_name) {
+            if !self.vault_root.exists() {
+                let _ = std::fs::create_dir_all(&self.vault_root);
+                not_content_indexed(&self.vault_root);
+            }
+            self.vault_root.clone()
+        } else {
+            self.root.clone()
+        };
         p.push(sanitize_component(remote_name));
         for part in sub.split(['/', '\\']) {
             if part.is_empty() {
@@ -77,8 +174,22 @@ impl RemoteCache {
     /// Record a freshly-downloaded file and make sure the cache-wide
     /// watcher is armed. Idempotent — called from every download worker.
     pub fn register(self: &Arc<Self>, staged: PathBuf, remote: NavPath, hwnd: HwndSend) {
+        let in_vault = staged.starts_with(&self.vault_root);
+        if in_vault {
+            // Keep Windows Search from indexing the decrypted text.
+            not_content_indexed(&staged);
+        }
         self.insert_record(staged, remote);
         self.ensure_watcher(hwnd);
+        if in_vault {
+            let mut watched = self.vault_watched.lock();
+            if !*watched && let Some(w) = self.watcher.lock().as_mut() {
+                match w.watch(&self.vault_root, RecursiveMode::Recursive) {
+                    Ok(()) => *watched = true,
+                    Err(e) => tracing::warn!("vault stage watch failed: {}", e),
+                }
+            }
+        }
     }
 
     /// Just the bookkeeping half of `register` — split out so tests can
@@ -206,6 +317,73 @@ impl Default for RemoteCache {
     }
 }
 
+/// Mark `p` as not to be indexed by Windows Search. Best effort.
+fn not_content_indexed(p: &Path) {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
+        INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    };
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = p
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let cur = GetFileAttributesW(PCWSTR(wide.as_ptr()));
+        if cur == INVALID_FILE_ATTRIBUTES {
+            return;
+        }
+        let _ = SetFileAttributesW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(cur | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0),
+        );
+    }
+}
+
+/// Remove `dir` and everything in it, carrying on past what can't be
+/// removed, and say what that was. A missing `dir` is a clean result.
+pub fn remove_tree_reporting(dir: &Path) -> PurgeOutcome {
+    let mut out = PurgeOutcome::default();
+    if !dir.exists() {
+        return out;
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    let mut dirs = Vec::new();
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(p),
+                _ => {
+                    // A read-only copy (an editor's choice) must go too.
+                    if let Ok(m) = p.metadata() {
+                        let mut perm = m.permissions();
+                        if perm.readonly() {
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            perm.set_readonly(false);
+                            let _ = std::fs::set_permissions(&p, perm);
+                        }
+                    }
+                    if std::fs::remove_file(&p).is_err() {
+                        out.left.push(p);
+                    }
+                }
+            }
+        }
+        dirs.push(d);
+    }
+    // Deepest first.
+    for d in dirs.iter().rev() {
+        let _ = std::fs::remove_dir(d);
+    }
+    out
+}
+
 /// Strip characters that would break a Windows path component.
 fn sanitize_component(s: &str) -> String {
     s.chars()
@@ -223,6 +401,26 @@ mod tests {
 
     fn fake_cache() -> RemoteCache {
         RemoteCache::new()
+    }
+
+    #[test]
+    fn remove_tree_takes_read_only_files_and_reports_nothing_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("v");
+        std::fs::create_dir_all(d.join("a").join("b")).unwrap();
+        let f = d.join("a").join("b").join("plain.txt");
+        std::fs::write(&f, "decrypted").unwrap();
+        let mut perm = std::fs::metadata(&f).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&f, perm).unwrap();
+        std::fs::write(d.join("~$lock.docx"), "editor's").unwrap();
+        let out = remove_tree_reporting(&d);
+        assert!(out.left.is_empty(), "{:?}", out.left);
+        assert!(!d.exists());
+        assert!(
+            remove_tree_reporting(&d).left.is_empty(),
+            "missing is clean"
+        );
     }
 
     #[test]
